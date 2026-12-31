@@ -215,27 +215,24 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 
 	// Identity-bound user sessions must not allow per-request header options to
 	// rewrite the headers that describe the client identity.
-	var identityHeaders map[string]string
+	var identityHeaders map[string][]string
 	if s.Account == AccountUser {
-		identityHeaders = make(map[string]string, len(userProtectedHeaders))
-		for _, key := range userProtectedHeaders {
-			identityHeaders[key] = req.Header.Get(key)
-		}
+		identityHeaders = identityHeaderValues(req.Header)
 	}
 
-	client := s.httpClient()
 	cfg := newRequestConfig(s, req)
-	cfg.Client = client
+	expectedClient := cfg.Client
 	for _, opt := range options {
 		opt(cfg)
 	}
 	if s.Account == AccountUser {
-		if cfg.Client != client {
+		if cfg.Client != expectedClient {
 			bucket.Release(nil)
 			return nil, ErrUserTransportMismatch
 		}
+		currentHeaders := identityHeaderValues(cfg.Request.Header)
 		for key, want := range identityHeaders {
-			if cfg.Request.Header.Get(key) != want {
+			if !stringSlicesEqual(currentHeaders[key], want) {
 				bucket.Release(nil)
 				return nil, ErrUserHeaderOverride
 			}
@@ -328,11 +325,6 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		if strings.Index(s.getToken(), "Bot ") != 0 {
 			s.log(LogInformational, ErrUnauthorized.Error())
 		}
-		err = newRestError(req, resp, response)
-		return
-	case http.StatusForbidden:
-		// 20001/20002 are per-endpoint auth/account-type failures. Do not
-		// retry them through the rate-limit retry path.
 		err = newRestError(req, resp, response)
 		return
 	default: // Error condition

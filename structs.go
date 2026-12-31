@@ -73,6 +73,7 @@ type Session struct {
 	// lastGatewayClose records the close frame from Discord so callers can
 	// inspect 4004/4012-4014 failures and avoid blind reconnect loops.
 	lastGatewayClose *GatewayCloseError
+	gatewayCloseMu   sync.RWMutex
 
 	// qosInitializedAt is the Unix millisecond time used by Opcode 41.
 	qosInitializedAt int64

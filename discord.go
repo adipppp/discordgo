@@ -87,7 +87,9 @@ func newSession(token string, account AccountType, identity IdentityProvider) (s
 		// Per-session HTTP/WebSocket transports must stay identity-bound.
 		// The caller must supply a proxy/cookie-jar-bearing Client/Dialer;
 		// later per-request WithClient/WithHeader overrides are rejected.
-		applyIdentityTransport(s, snapshot)
+		if err = applyIdentityTransport(s, snapshot); err != nil {
+			return nil, err
+		}
 	}
 
 	s.setToken(token)

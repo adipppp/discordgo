@@ -175,12 +175,42 @@ func mergeMergedMembers(guild *Guild, members []*Member) {
 			continue
 		}
 		if ex, ok := existing[uid]; ok && ex != nil {
-			if ex.User == nil && m.User != nil {
+			if m.User != nil {
 				ex.User = m.User
 			}
 			if ex.UserID == "" {
 				ex.UserID = uid
 			}
+			if m.Nick != "" {
+				ex.Nick = m.Nick
+			}
+			if !m.JoinedAt.IsZero() {
+				ex.JoinedAt = m.JoinedAt
+			}
+			if m.Roles != nil {
+				ex.Roles = m.Roles
+			}
+			if m.Avatar != "" {
+				ex.Avatar = m.Avatar
+			}
+			if m.Banner != "" {
+				ex.Banner = m.Banner
+			}
+			if m.PremiumSince != nil {
+				ex.PremiumSince = m.PremiumSince
+			}
+			if m.Flags != 0 {
+				ex.Flags = m.Flags
+			}
+			if m.Permissions != 0 {
+				ex.Permissions = m.Permissions
+			}
+			if m.CommunicationDisabledUntil != nil {
+				ex.CommunicationDisabledUntil = m.CommunicationDisabledUntil
+			}
+			ex.Deaf = m.Deaf
+			ex.Mute = m.Mute
+			ex.Pending = m.Pending
 			continue
 		}
 		existing[uid] = m

@@ -319,7 +319,7 @@ func (v *VoiceConnection) open() (err error) {
 			header[key] = values
 		}
 	}
-	v.wsConn, _, err = v.session.Dialer.Dial(vg, header)
+	v.wsConn, _, err = v.session.wsDialer().Dial(vg, header)
 	if err != nil {
 		v.log(LogWarning, "error connecting to voice endpoint %s, %s", vg, err)
 		v.log(LogDebug, "voice struct: %#v\n", v)

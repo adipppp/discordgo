@@ -197,6 +197,19 @@ func TestUserProtectedHeaderOverride(t *testing.T) {
 		}
 	}
 
+	_, err = s.Request("GET", "https://discord.com/api/v9/test", nil, func(cfg *RequestConfig) {
+		cfg.Request.Header.Add("Authorization", "evil")
+	})
+	if !errors.Is(err, ErrUserHeaderOverride) {
+		t.Errorf("Header.Add on protected header should be rejected, got %v", err)
+	}
+	_, err = s.Request("GET", "https://discord.com/api/v9/test", nil, func(cfg *RequestConfig) {
+		cfg.Request.Header["authorization"] = []string{"evil"}
+	})
+	if !errors.Is(err, ErrUserHeaderOverride) {
+		t.Errorf("non-canonical protected header key should be rejected, got %v", err)
+	}
+
 	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader("X-Custom", "ok")); err != nil {
 		t.Fatalf("non-protected header override should be allowed, got %v", err)
 	}
@@ -314,6 +327,75 @@ func TestUserCloseSmoke(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
+	}
+}
+
+func TestGatewayCloseWhileSessionLocked(t *testing.T) {
+	s, err := New("bot-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.wrapGatewayReadError(&websocket.CloseError{Code: 4004, Text: "auth"})
+	}()
+	var wrapped error
+	select {
+	case wrapped = <-done:
+	case <-time.After(2 * time.Second):
+		s.Unlock()
+		t.Fatal("wrapGatewayReadError deadlocked while Session lock held")
+	}
+	s.Unlock()
+	if !isFatalGatewayError(wrapped) {
+		t.Errorf("expected fatal gateway close error, got %v", wrapped)
+	}
+	if got := s.LastGatewayClose(); got == nil || got.Code != 4004 {
+		t.Errorf("LastGatewayClose = %+v", got)
+	}
+}
+
+func TestRelationshipEventJSON(t *testing.T) {
+	var ev RelationshipAdd
+	raw := []byte(`{"id":"u7","type":1,"user":{"id":"u7","username":"dave"}}`)
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		t.Fatalf("unmarshal RelationshipAdd: %v", err)
+	}
+	if ev.Relationship == nil || ev.User == nil || ev.User.ID != "u7" {
+		t.Fatalf("expected embedded relationship with user, got %+v", ev.Relationship)
+	}
+	state := NewState()
+	se := &Session{Account: AccountUser, State: state}
+	if err := state.OnInterface(se, &ev); err != nil {
+		t.Fatalf("State.OnInterface returned error: %v", err)
+	}
+	rel, err := state.Relationship("u7")
+	if err != nil {
+		t.Fatalf("State.Relationship returned error: %v", err)
+	}
+	if rel.User == nil || rel.User.Username != "dave" {
+		t.Errorf("expected cached relationship user dave, got %+v", rel.User)
+	}
+}
+
+func TestRefreshRejectsProxyOnCustomTransport(t *testing.T) {
+	proxy, err := url.Parse("http://127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated := testIdentity()
+	rotated.ProxyURL = proxy
+	provider := NewDynamicIdentity(testIdentity(), func() (IdentitySnapshot, error) { return rotated, nil })
+	s, err := NewUser("raw-token", provider)
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("unused")
+	})
+	if err := s.refreshIdentity(); !errors.Is(err, ErrIdentityProxyTransport) {
+		t.Errorf("expected ErrIdentityProxyTransport, got %v", err)
 	}
 }
 

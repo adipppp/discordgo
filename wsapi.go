@@ -951,6 +951,10 @@ func (s *Session) identify() error {
 		s.Identify.Shard = &[2]int{s.ShardID, s.ShardCount}
 	}
 	ident := s.Identify
+	// Copy pointer fields so cacheClientStateFromReady cannot mutate the
+	// packet while WriteJSON marshals it outside the lock.
+	ident.ClientState = cloneIdentifyClientState(ident.ClientState)
+	ident.Shard = copyShard(ident.Shard)
 	s.tokenMu.Unlock()
 
 	// Send Identify packet to Discord

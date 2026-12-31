@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -31,6 +32,34 @@ var userProtectedHeaders = []string{
 	"Referer",
 }
 
+// identityHeaderValues extracts all values for the protected headers,
+// case-insensitively and including non-canonical map keys.
+func identityHeaderValues(h http.Header) map[string][]string {
+	out := make(map[string][]string, len(userProtectedHeaders))
+	for _, key := range userProtectedHeaders {
+		var vals []string
+		for k, v := range h {
+			if strings.EqualFold(k, key) {
+				vals = append(vals, v...)
+			}
+		}
+		out[key] = vals
+	}
+	return out
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 var (
 	ErrIdentityRequired        = errors.New("discordgo: user session requires a client identity provider")
 	ErrUserTokenPrefixed       = errors.New("discordgo: NewUser expects a raw user token without Bot/Bearer prefix")
@@ -38,6 +67,7 @@ var (
 	ErrUserUnauthorized        = errors.New("discordgo: user token was unauthorized or revoked")
 	ErrUserTransportMismatch   = errors.New("discordgo: user session transport must stay bound to its identity")
 	ErrUserHeaderOverride      = errors.New("discordgo: user session identity headers cannot be overridden")
+	ErrIdentityProxyTransport  = errors.New("discordgo: cannot apply proxy to a non-*http.Transport client transport")
 )
 
 // userUnauthorizedError wraps a RESTError so callers can match both
@@ -222,9 +252,11 @@ func (s *Session) refreshIdentity() error {
 		return err
 	}
 	snapshot := sanitizeIdentitySnapshot(s.Identity.Snapshot())
-	s.setIdentitySnapshot(snapshot)
 	// Refresh must rebind transport and seeded cookies as well as headers.
-	applyIdentityTransport(s, snapshot)
+	if err := applyIdentityTransport(s, snapshot); err != nil {
+		return err
+	}
+	s.setIdentitySnapshot(snapshot)
 	return nil
 }
 
@@ -243,6 +275,9 @@ func (s *Session) setToken(token string) {
 	s.tokenMu.Unlock()
 }
 
+// Callers holding s.Client/s.Dialer directly bypass transportMu; identity
+// refreshes swap those pointers atomically, so concurrent readers should use
+// httpClient/wsDialer.
 func (s *Session) httpClient() *http.Client {
 	s.transportMu.RLock()
 	defer s.transportMu.RUnlock()
@@ -253,6 +288,28 @@ func (s *Session) wsDialer() *websocket.Dialer {
 	s.transportMu.RLock()
 	defer s.transportMu.RUnlock()
 	return s.Dialer
+}
+
+func copyShard(shard *[2]int) *[2]int {
+	if shard == nil {
+		return nil
+	}
+	cp := *shard
+	return &cp
+}
+
+func cloneIdentifyClientState(cs *IdentifyClientState) *IdentifyClientState {
+	if cs == nil {
+		return nil
+	}
+	out := *cs
+	if cs.GuildVersions != nil {
+		out.GuildVersions = make(map[string]int, len(cs.GuildVersions))
+		for k, v := range cs.GuildVersions {
+			out.GuildVersions[k] = v
+		}
+	}
+	return &out
 }
 
 // mergeIdentifyClientState combines the snapshot's client state with values
@@ -334,7 +391,7 @@ func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 	req.Header.Set("User-Agent", s.UserAgent)
 }
 
-func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
+func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) error {
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
 
@@ -349,12 +406,16 @@ func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
 				s.identityBaseTransport = client.Transport
 			}
 			var transport *http.Transport
-			if base, ok := s.identityBaseTransport.(*http.Transport); ok {
+			if s.identityBaseTransport == nil {
+				if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+					transport = defaultTransport.Clone()
+				} else {
+					transport = &http.Transport{}
+				}
+			} else if base, ok := s.identityBaseTransport.(*http.Transport); ok {
 				transport = base.Clone()
-			} else if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
-				transport = defaultTransport.Clone()
 			} else {
-				transport = &http.Transport{}
+				return ErrIdentityProxyTransport
 			}
 			transport.Proxy = http.ProxyURL(snapshot.ProxyURL)
 			next := *client
@@ -417,4 +478,5 @@ func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
 	}
 
 	s.identityTransportBound = snapshot.ProxyURL != nil
+	return nil
 }

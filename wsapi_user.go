@@ -59,15 +59,15 @@ func (s *Session) wrapGatewayReadError(err error) error {
 }
 
 func (s *Session) recordGatewayClose(closeErr *GatewayCloseError) {
-	s.Lock()
+	s.gatewayCloseMu.Lock()
 	s.lastGatewayClose = closeErr
-	s.Unlock()
+	s.gatewayCloseMu.Unlock()
 }
 
 // LastGatewayClose returns the last close frame observed, if any.
 func (s *Session) LastGatewayClose() *GatewayCloseError {
-	s.RLock()
-	defer s.RUnlock()
+	s.gatewayCloseMu.RLock()
+	defer s.gatewayCloseMu.RUnlock()
 	if s.lastGatewayClose == nil {
 		return nil
 	}

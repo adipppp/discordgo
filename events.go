@@ -86,19 +86,16 @@ type ReadySupplemental struct {
 // RelationshipAdd is the data for a RELATIONSHIP_ADD event.
 type RelationshipAdd struct {
 	*Relationship
-	User *User `json:"user,omitempty"`
 }
 
 // RelationshipUpdate is the data for a RELATIONSHIP_UPDATE event.
 type RelationshipUpdate struct {
 	*Relationship
-	User *User `json:"user,omitempty"`
 }
 
 // RelationshipRemove is the data for a RELATIONSHIP_REMOVE event.
 type RelationshipRemove struct {
 	*Relationship
-	User *User `json:"user,omitempty"`
 }
 
 // GameRelationshipAdd is the data for a GAME_RELATIONSHIP_ADD event.
