@@ -44,6 +44,193 @@ type Ready struct {
 	Application      *Application `json:"application"`
 	Guilds           []*Guild     `json:"guilds"`
 	PrivateChannels  []*Channel   `json:"private_channels"`
+
+	// User-client fields absent from the bot-oriented v0.29.0 model.
+	AuthToken            string            `json:"auth_token,omitempty"`
+	AuthSessionIDHash    string            `json:"auth_session_id_hash,omitempty"`
+	ReadState            json.RawMessage   `json:"read_state,omitempty"`
+	UserGuildSettings    json.RawMessage   `json:"user_guild_settings,omitempty"`
+	UserSettings         json.RawMessage   `json:"user_settings,omitempty"`
+	UserSettingsProto    string            `json:"user_settings_proto,omitempty"`
+	NotificationSettings json.RawMessage   `json:"notification_settings,omitempty"`
+	Relationships        []*Relationship   `json:"relationships,omitempty"`
+	GameRelationships    json.RawMessage   `json:"game_relationships,omitempty"`
+	ConnectedAccounts    json.RawMessage   `json:"connected_accounts,omitempty"`
+	Notes                map[string]string `json:"notes,omitempty"`
+	MergedPresences      json.RawMessage   `json:"merged_presences,omitempty"`
+	MergedMembers        json.RawMessage   `json:"merged_members,omitempty"`
+	Users                []*User           `json:"users,omitempty"`
+	Experiments          json.RawMessage   `json:"experiments,omitempty"`
+	GuildExperiments     json.RawMessage   `json:"guild_experiments,omitempty"`
+	APICodeVersion       int               `json:"api_code_version,omitempty"`
+	Sessions             json.RawMessage   `json:"sessions,omitempty"`
+	Auth                 json.RawMessage   `json:"auth,omitempty"`
+	CountryCode          string            `json:"country_code,omitempty"`
+	Consents             json.RawMessage   `json:"consents,omitempty"`
+	Tutorial             json.RawMessage   `json:"tutorial,omitempty"`
+	FeatureFlags         json.RawMessage   `json:"feature_flags,omitempty"`
+	Scopes               []string          `json:"scopes,omitempty"`
+	SessionType          string            `json:"session_type,omitempty"`
+}
+
+// ReadySupplemental is sent after READY when PRIORITIZED_READY_PAYLOAD is enabled.
+type ReadySupplemental struct {
+	Guilds              json.RawMessage `json:"guilds,omitempty"`
+	MergedMembers       json.RawMessage `json:"merged_members,omitempty"`
+	MergedPresences     json.RawMessage `json:"merged_presences,omitempty"`
+	LazyPrivateChannels json.RawMessage `json:"lazy_private_channels,omitempty"`
+	Disclose            []string        `json:"disclose,omitempty"`
+	GameInvites         json.RawMessage `json:"game_invites,omitempty"`
+}
+
+// RelationshipAdd is the data for a RELATIONSHIP_ADD event.
+type RelationshipAdd struct {
+	*Relationship
+	User *User `json:"user,omitempty"`
+}
+
+// RelationshipUpdate is the data for a RELATIONSHIP_UPDATE event.
+type RelationshipUpdate struct {
+	*Relationship
+	User *User `json:"user,omitempty"`
+}
+
+// RelationshipRemove is the data for a RELATIONSHIP_REMOVE event.
+type RelationshipRemove struct {
+	*Relationship
+	User *User `json:"user,omitempty"`
+}
+
+// GameRelationshipAdd is the data for a GAME_RELATIONSHIP_ADD event.
+type GameRelationshipAdd struct {
+	ID     string `json:"id,omitempty"`
+	GameID string `json:"game_id,omitempty"`
+	UserID string `json:"user_id,omitempty"`
+}
+
+// GameRelationshipRemove is the data for a GAME_RELATIONSHIP_REMOVE event.
+type GameRelationshipRemove struct {
+	ID     string `json:"id,omitempty"`
+	GameID string `json:"game_id,omitempty"`
+	UserID string `json:"user_id,omitempty"`
+}
+
+// MessageAck is the data for a MESSAGE_ACK event.
+type MessageAck struct {
+	ChannelID  string `json:"channel_id"`
+	MessageID  string `json:"message_id"`
+	Version    int    `json:"version"`
+	LastPinned string `json:"last_pinned,omitempty"`
+}
+
+// ChannelUnreadUpdate is the data for a CHANNEL_UNREAD_UPDATE event.
+type ChannelUnreadUpdate struct {
+	GuildID        string          `json:"guild_id"`
+	ChannelUnreads json.RawMessage `json:"channel_unreads"`
+}
+
+// PassiveUpdateV1 is the data for a PASSIVE_UPDATE_V1 event.
+type PassiveUpdateV1 struct {
+	ChannelID string          `json:"channel_id,omitempty"`
+	Version   int             `json:"version,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
+}
+
+// PassiveUpdateV2 is the data for a PASSIVE_UPDATE_V2 event.
+type PassiveUpdateV2 struct {
+	ChannelID string          `json:"channel_id,omitempty"`
+	Version   int             `json:"version,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
+}
+
+// UserSettingsUpdate is the data for a USER_SETTINGS_UPDATE event.
+type UserSettingsUpdate struct {
+	Status string          `json:"status,omitempty"`
+	Data   json.RawMessage `json:"data,omitempty"`
+}
+
+// UserGuildSettingsUpdate is the data for a USER_GUILD_SETTINGS_UPDATE event.
+type UserGuildSettingsUpdate struct {
+	GuildID string          `json:"guild_id,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+// UserNoteUpdate is the data for a USER_NOTE_UPDATE event.
+type UserNoteUpdate struct {
+	UserID string `json:"id"`
+	Note   string `json:"note"`
+}
+
+// UserConnectionsUpdate is the data for a USER_CONNECTIONS_UPDATE event.
+type UserConnectionsUpdate struct {
+	Connections []*UserConnection `json:"connections,omitempty"`
+}
+
+// UserApplicationUpdate is the data for a USER_APPLICATION_UPDATE event.
+type UserApplicationUpdate struct {
+	ApplicationID string          `json:"application_id,omitempty"`
+	Data          json.RawMessage `json:"data,omitempty"`
+}
+
+// AuthSessionChange is the data for an AUTH_SESSION_CHANGE event.
+type AuthSessionChange struct {
+	SessionIDHash string          `json:"auth_session_id_hash,omitempty"`
+	Data          json.RawMessage `json:"data,omitempty"`
+}
+
+// SessionsReplace is the data for a SESSIONS_REPLACE event.
+type SessionsReplace struct {
+	Sessions json.RawMessage `json:"sessions,omitempty"`
+}
+
+// ChannelRecipientAdd is the data for a CHANNEL_RECIPIENT_ADD event.
+type ChannelRecipientAdd struct {
+	ChannelID string `json:"channel_id"`
+	User      *User  `json:"user,omitempty"`
+}
+
+// ChannelRecipientRemove is the data for a CHANNEL_RECIPIENT_REMOVE event.
+type ChannelRecipientRemove struct {
+	ChannelID string `json:"channel_id"`
+	User      *User  `json:"user,omitempty"`
+}
+
+// GuildJoinRequestCreate is the data for a GUILD_JOIN_REQUEST_CREATE event.
+type GuildJoinRequestCreate struct {
+	GuildID string          `json:"guild_id"`
+	Status  string          `json:"status,omitempty"`
+	Request json.RawMessage `json:"request,omitempty"`
+}
+
+// GuildJoinRequestUpdate is the data for a GUILD_JOIN_REQUEST_UPDATE event.
+type GuildJoinRequestUpdate struct {
+	GuildID string          `json:"guild_id"`
+	Status  string          `json:"status,omitempty"`
+	Request json.RawMessage `json:"request,omitempty"`
+}
+
+// GuildJoinRequestDelete is the data for a GUILD_JOIN_REQUEST_DELETE event.
+type GuildJoinRequestDelete struct {
+	GuildID string `json:"guild_id"`
+	UserID  string `json:"user_id"`
+}
+
+// DeletedEntityIds is the data for a DELETED_ENTITY_IDS event.
+type DeletedEntityIds struct {
+	GuildID  string          `json:"guild_id,omitempty"`
+	Messages json.RawMessage `json:"messages,omitempty"`
+	Channels json.RawMessage `json:"channels,omitempty"`
+	Threads  json.RawMessage `json:"threads,omitempty"`
+}
+
+// SavedMessageCreate is the data for a SAVED_MESSAGE_CREATE event.
+type SavedMessageCreate struct {
+	Message *Message `json:"message,omitempty"`
+}
+
+// SavedMessageDelete is the data for a SAVED_MESSAGE_DELETE event.
+type SavedMessageDelete struct {
+	Message *Message `json:"message,omitempty"`
 }
 
 // ChannelCreate is the data for a ChannelCreate event.

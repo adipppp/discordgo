@@ -16,6 +16,7 @@ package discordgo
 import (
 	"net/http"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -24,12 +25,31 @@ import (
 // VERSION of DiscordGo, follows Semantic Versioning. (http://semver.org/)
 const VERSION = "0.29.0"
 
-// New creates a new Discord session with provided token.
-// If the token is for a bot, it must be prefixed with "Bot "
-// 		e.g. "Bot ..."
-// Or if it is an OAuth2 token, it must be prefixed with "Bearer "
-//		e.g. "Bearer ..."
+// New creates a bot Discord session with the provided token.
+// The token must be prefixed with "Bot " or "Bearer ", as before.
 func New(token string) (s *Session, err error) {
+	return newSession(token, AccountBot, nil)
+}
+
+// NewUser creates a raw user-account session. identity must describe the
+// exact client that minted the token; it cannot be inferred from the token.
+func NewUser(token string, identity IdentityProvider) (s *Session, err error) {
+	if strings.HasPrefix(token, "Bot ") || strings.HasPrefix(token, "Bearer ") {
+		return nil, ErrUserTokenPrefixed
+	}
+	if identity == nil {
+		return nil, ErrIdentityRequired
+	}
+	s, err = newSession(token, AccountUser, identity)
+	if err != nil {
+		return nil, err
+	}
+	// User accounts are not gated by bot developer-portal privileged intents.
+	s.Identify.Intents = IntentsAll
+	return s, nil
+}
+
+func newSession(token string, account AccountType, identity IdentityProvider) (s *Session, err error) {
 
 	// Create an empty Session interface.
 	s = &Session{
@@ -45,18 +65,31 @@ func New(token string) (s *Session, err error) {
 		MaxRestRetries:                     3,
 		Client:                             &http.Client{Timeout: (20 * time.Second)},
 		Dialer:                             websocket.DefaultDialer,
+		Account:                            account,
+		Identity:                           identity,
 		UserAgent:                          "DiscordBot (https://github.com/bwmarrin/discordgo, v" + VERSION + ")",
 		sequence:                           new(int64),
 		LastHeartbeatAck:                   time.Now().UTC(),
 	}
 
-	// Initialize the Identify Package with defaults
-	// These can be modified prior to calling Open()
 	s.Identify.Compress = true
 	s.Identify.LargeThreshold = 250
-	s.Identify.Properties.OS = runtime.GOOS
-	s.Identify.Properties.Browser = "DiscordGo v" + VERSION
-	s.Identify.Intents = IntentsAllWithoutPrivileged
+
+	if account == AccountBot {
+		s.Identify.Properties.OS = runtime.GOOS
+		s.Identify.Properties.Browser = "DiscordGo v" + VERSION
+		s.Identify.Intents = IntentsAllWithoutPrivileged
+	} else {
+		snapshot := identity.Snapshot()
+		s.UserAgent = snapshot.UserAgent
+		s.setIdentitySnapshot(snapshot)
+		s.qosInitializedAt = time.Now().UnixNano() / int64(time.Millisecond)
+		// Per-session HTTP/WebSocket transports must stay identity-bound.
+		// The caller must supply a proxy/cookie-jar-bearing Client/Dialer;
+		// later per-request WithClient/WithHeader overrides are rejected.
+		applyIdentityTransport(s, snapshot)
+	}
+
 	s.Identify.Token = token
 	s.Token = token
 

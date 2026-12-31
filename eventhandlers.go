@@ -8,6 +8,7 @@ package discordgo
 // EventTypes surrounded by __ are synthetic and are internal to DiscordGo.
 const (
 	applicationCommandPermissionsUpdateEventType = "APPLICATION_COMMAND_PERMISSIONS_UPDATE"
+	authSessionChangeEventType                   = "AUTH_SESSION_CHANGE"
 	autoModerationActionExecutionEventType       = "AUTO_MODERATION_ACTION_EXECUTION"
 	autoModerationRuleCreateEventType            = "AUTO_MODERATION_RULE_CREATE"
 	autoModerationRuleDeleteEventType            = "AUTO_MODERATION_RULE_DELETE"
@@ -15,13 +16,19 @@ const (
 	channelCreateEventType                       = "CHANNEL_CREATE"
 	channelDeleteEventType                       = "CHANNEL_DELETE"
 	channelPinsUpdateEventType                   = "CHANNEL_PINS_UPDATE"
+	channelRecipientAddEventType                 = "CHANNEL_RECIPIENT_ADD"
+	channelRecipientRemoveEventType              = "CHANNEL_RECIPIENT_REMOVE"
+	channelUnreadUpdateEventType                 = "CHANNEL_UNREAD_UPDATE"
 	channelUpdateEventType                       = "CHANNEL_UPDATE"
 	connectEventType                             = "__CONNECT__"
+	deletedEntityIdsEventType                    = "DELETED_ENTITY_IDS"
 	disconnectEventType                          = "__DISCONNECT__"
 	entitlementCreateEventType                   = "ENTITLEMENT_CREATE"
 	entitlementDeleteEventType                   = "ENTITLEMENT_DELETE"
 	entitlementUpdateEventType                   = "ENTITLEMENT_UPDATE"
 	eventEventType                               = "__EVENT__"
+	gameRelationshipAddEventType                 = "GAME_RELATIONSHIP_ADD"
+	gameRelationshipRemoveEventType              = "GAME_RELATIONSHIP_REMOVE"
 	guildAuditLogEntryCreateEventType            = "GUILD_AUDIT_LOG_ENTRY_CREATE"
 	guildBanAddEventType                         = "GUILD_BAN_ADD"
 	guildBanRemoveEventType                      = "GUILD_BAN_REMOVE"
@@ -29,6 +36,9 @@ const (
 	guildDeleteEventType                         = "GUILD_DELETE"
 	guildEmojisUpdateEventType                   = "GUILD_EMOJIS_UPDATE"
 	guildIntegrationsUpdateEventType             = "GUILD_INTEGRATIONS_UPDATE"
+	guildJoinRequestCreateEventType              = "GUILD_JOIN_REQUEST_CREATE"
+	guildJoinRequestDeleteEventType              = "GUILD_JOIN_REQUEST_DELETE"
+	guildJoinRequestUpdateEventType              = "GUILD_JOIN_REQUEST_UPDATE"
 	guildMemberAddEventType                      = "GUILD_MEMBER_ADD"
 	guildMemberRemoveEventType                   = "GUILD_MEMBER_REMOVE"
 	guildMemberUpdateEventType                   = "GUILD_MEMBER_UPDATE"
@@ -49,6 +59,7 @@ const (
 	interactionCreateEventType                   = "INTERACTION_CREATE"
 	inviteCreateEventType                        = "INVITE_CREATE"
 	inviteDeleteEventType                        = "INVITE_DELETE"
+	messageAckEventType                          = "MESSAGE_ACK"
 	messageCreateEventType                       = "MESSAGE_CREATE"
 	messageDeleteEventType                       = "MESSAGE_DELETE"
 	messageDeleteBulkEventType                   = "MESSAGE_DELETE_BULK"
@@ -59,11 +70,20 @@ const (
 	messageReactionRemoveAllEventType            = "MESSAGE_REACTION_REMOVE_ALL"
 	messageReactionRemoveEmojiEventType          = "MESSAGE_REACTION_REMOVE_EMOJI"
 	messageUpdateEventType                       = "MESSAGE_UPDATE"
+	passiveUpdateV1EventType                     = "PASSIVE_UPDATE_V1"
+	passiveUpdateV2EventType                     = "PASSIVE_UPDATE_V2"
 	presenceUpdateEventType                      = "PRESENCE_UPDATE"
 	presencesReplaceEventType                    = "PRESENCES_REPLACE"
 	rateLimitEventType                           = "__RATE_LIMIT__"
 	readyEventType                               = "READY"
+	readySupplementalEventType                   = "READY_SUPPLEMENTAL"
+	relationshipAddEventType                     = "RELATIONSHIP_ADD"
+	relationshipRemoveEventType                  = "RELATIONSHIP_REMOVE"
+	relationshipUpdateEventType                  = "RELATIONSHIP_UPDATE"
 	resumedEventType                             = "RESUMED"
+	savedMessageCreateEventType                  = "SAVED_MESSAGE_CREATE"
+	savedMessageDeleteEventType                  = "SAVED_MESSAGE_DELETE"
+	sessionsReplaceEventType                     = "SESSIONS_REPLACE"
 	stageInstanceEventCreateEventType            = "STAGE_INSTANCE_EVENT_CREATE"
 	stageInstanceEventDeleteEventType            = "STAGE_INSTANCE_EVENT_DELETE"
 	stageInstanceEventUpdateEventType            = "STAGE_INSTANCE_EVENT_UPDATE"
@@ -77,6 +97,11 @@ const (
 	threadMembersUpdateEventType                 = "THREAD_MEMBERS_UPDATE"
 	threadUpdateEventType                        = "THREAD_UPDATE"
 	typingStartEventType                         = "TYPING_START"
+	userApplicationUpdateEventType               = "USER_APPLICATION_UPDATE"
+	userConnectionsUpdateEventType               = "USER_CONNECTIONS_UPDATE"
+	userGuildSettingsUpdateEventType             = "USER_GUILD_SETTINGS_UPDATE"
+	userNoteUpdateEventType                      = "USER_NOTE_UPDATE"
+	userSettingsUpdateEventType                  = "USER_SETTINGS_UPDATE"
 	userUpdateEventType                          = "USER_UPDATE"
 	voiceServerUpdateEventType                   = "VOICE_SERVER_UPDATE"
 	voiceStateUpdateEventType                    = "VOICE_STATE_UPDATE"
@@ -99,6 +124,26 @@ func (eh applicationCommandPermissionsUpdateEventHandler) New() interface{} {
 // Handle is the handler for ApplicationCommandPermissionsUpdate events.
 func (eh applicationCommandPermissionsUpdateEventHandler) Handle(s *Session, i interface{}) {
 	if t, ok := i.(*ApplicationCommandPermissionsUpdate); ok {
+		eh(s, t)
+	}
+}
+
+// authSessionChangeEventHandler is an event handler for AuthSessionChange events.
+type authSessionChangeEventHandler func(*Session, *AuthSessionChange)
+
+// Type returns the event type for AuthSessionChange events.
+func (eh authSessionChangeEventHandler) Type() string {
+	return authSessionChangeEventType
+}
+
+// New returns a new instance of AuthSessionChange.
+func (eh authSessionChangeEventHandler) New() interface{} {
+	return &AuthSessionChange{}
+}
+
+// Handle is the handler for AuthSessionChange events.
+func (eh authSessionChangeEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*AuthSessionChange); ok {
 		eh(s, t)
 	}
 }
@@ -243,6 +288,66 @@ func (eh channelPinsUpdateEventHandler) Handle(s *Session, i interface{}) {
 	}
 }
 
+// channelRecipientAddEventHandler is an event handler for ChannelRecipientAdd events.
+type channelRecipientAddEventHandler func(*Session, *ChannelRecipientAdd)
+
+// Type returns the event type for ChannelRecipientAdd events.
+func (eh channelRecipientAddEventHandler) Type() string {
+	return channelRecipientAddEventType
+}
+
+// New returns a new instance of ChannelRecipientAdd.
+func (eh channelRecipientAddEventHandler) New() interface{} {
+	return &ChannelRecipientAdd{}
+}
+
+// Handle is the handler for ChannelRecipientAdd events.
+func (eh channelRecipientAddEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*ChannelRecipientAdd); ok {
+		eh(s, t)
+	}
+}
+
+// channelRecipientRemoveEventHandler is an event handler for ChannelRecipientRemove events.
+type channelRecipientRemoveEventHandler func(*Session, *ChannelRecipientRemove)
+
+// Type returns the event type for ChannelRecipientRemove events.
+func (eh channelRecipientRemoveEventHandler) Type() string {
+	return channelRecipientRemoveEventType
+}
+
+// New returns a new instance of ChannelRecipientRemove.
+func (eh channelRecipientRemoveEventHandler) New() interface{} {
+	return &ChannelRecipientRemove{}
+}
+
+// Handle is the handler for ChannelRecipientRemove events.
+func (eh channelRecipientRemoveEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*ChannelRecipientRemove); ok {
+		eh(s, t)
+	}
+}
+
+// channelUnreadUpdateEventHandler is an event handler for ChannelUnreadUpdate events.
+type channelUnreadUpdateEventHandler func(*Session, *ChannelUnreadUpdate)
+
+// Type returns the event type for ChannelUnreadUpdate events.
+func (eh channelUnreadUpdateEventHandler) Type() string {
+	return channelUnreadUpdateEventType
+}
+
+// New returns a new instance of ChannelUnreadUpdate.
+func (eh channelUnreadUpdateEventHandler) New() interface{} {
+	return &ChannelUnreadUpdate{}
+}
+
+// Handle is the handler for ChannelUnreadUpdate events.
+func (eh channelUnreadUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*ChannelUnreadUpdate); ok {
+		eh(s, t)
+	}
+}
+
 // channelUpdateEventHandler is an event handler for ChannelUpdate events.
 type channelUpdateEventHandler func(*Session, *ChannelUpdate)
 
@@ -274,6 +379,26 @@ func (eh connectEventHandler) Type() string {
 // Handle is the handler for Connect events.
 func (eh connectEventHandler) Handle(s *Session, i interface{}) {
 	if t, ok := i.(*Connect); ok {
+		eh(s, t)
+	}
+}
+
+// deletedEntityIdsEventHandler is an event handler for DeletedEntityIds events.
+type deletedEntityIdsEventHandler func(*Session, *DeletedEntityIds)
+
+// Type returns the event type for DeletedEntityIds events.
+func (eh deletedEntityIdsEventHandler) Type() string {
+	return deletedEntityIdsEventType
+}
+
+// New returns a new instance of DeletedEntityIds.
+func (eh deletedEntityIdsEventHandler) New() interface{} {
+	return &DeletedEntityIds{}
+}
+
+// Handle is the handler for DeletedEntityIds events.
+func (eh deletedEntityIdsEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*DeletedEntityIds); ok {
 		eh(s, t)
 	}
 }
@@ -364,6 +489,46 @@ func (eh eventEventHandler) Type() string {
 // Handle is the handler for Event events.
 func (eh eventEventHandler) Handle(s *Session, i interface{}) {
 	if t, ok := i.(*Event); ok {
+		eh(s, t)
+	}
+}
+
+// gameRelationshipAddEventHandler is an event handler for GameRelationshipAdd events.
+type gameRelationshipAddEventHandler func(*Session, *GameRelationshipAdd)
+
+// Type returns the event type for GameRelationshipAdd events.
+func (eh gameRelationshipAddEventHandler) Type() string {
+	return gameRelationshipAddEventType
+}
+
+// New returns a new instance of GameRelationshipAdd.
+func (eh gameRelationshipAddEventHandler) New() interface{} {
+	return &GameRelationshipAdd{}
+}
+
+// Handle is the handler for GameRelationshipAdd events.
+func (eh gameRelationshipAddEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*GameRelationshipAdd); ok {
+		eh(s, t)
+	}
+}
+
+// gameRelationshipRemoveEventHandler is an event handler for GameRelationshipRemove events.
+type gameRelationshipRemoveEventHandler func(*Session, *GameRelationshipRemove)
+
+// Type returns the event type for GameRelationshipRemove events.
+func (eh gameRelationshipRemoveEventHandler) Type() string {
+	return gameRelationshipRemoveEventType
+}
+
+// New returns a new instance of GameRelationshipRemove.
+func (eh gameRelationshipRemoveEventHandler) New() interface{} {
+	return &GameRelationshipRemove{}
+}
+
+// Handle is the handler for GameRelationshipRemove events.
+func (eh gameRelationshipRemoveEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*GameRelationshipRemove); ok {
 		eh(s, t)
 	}
 }
@@ -504,6 +669,66 @@ func (eh guildIntegrationsUpdateEventHandler) New() interface{} {
 // Handle is the handler for GuildIntegrationsUpdate events.
 func (eh guildIntegrationsUpdateEventHandler) Handle(s *Session, i interface{}) {
 	if t, ok := i.(*GuildIntegrationsUpdate); ok {
+		eh(s, t)
+	}
+}
+
+// guildJoinRequestCreateEventHandler is an event handler for GuildJoinRequestCreate events.
+type guildJoinRequestCreateEventHandler func(*Session, *GuildJoinRequestCreate)
+
+// Type returns the event type for GuildJoinRequestCreate events.
+func (eh guildJoinRequestCreateEventHandler) Type() string {
+	return guildJoinRequestCreateEventType
+}
+
+// New returns a new instance of GuildJoinRequestCreate.
+func (eh guildJoinRequestCreateEventHandler) New() interface{} {
+	return &GuildJoinRequestCreate{}
+}
+
+// Handle is the handler for GuildJoinRequestCreate events.
+func (eh guildJoinRequestCreateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*GuildJoinRequestCreate); ok {
+		eh(s, t)
+	}
+}
+
+// guildJoinRequestDeleteEventHandler is an event handler for GuildJoinRequestDelete events.
+type guildJoinRequestDeleteEventHandler func(*Session, *GuildJoinRequestDelete)
+
+// Type returns the event type for GuildJoinRequestDelete events.
+func (eh guildJoinRequestDeleteEventHandler) Type() string {
+	return guildJoinRequestDeleteEventType
+}
+
+// New returns a new instance of GuildJoinRequestDelete.
+func (eh guildJoinRequestDeleteEventHandler) New() interface{} {
+	return &GuildJoinRequestDelete{}
+}
+
+// Handle is the handler for GuildJoinRequestDelete events.
+func (eh guildJoinRequestDeleteEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*GuildJoinRequestDelete); ok {
+		eh(s, t)
+	}
+}
+
+// guildJoinRequestUpdateEventHandler is an event handler for GuildJoinRequestUpdate events.
+type guildJoinRequestUpdateEventHandler func(*Session, *GuildJoinRequestUpdate)
+
+// Type returns the event type for GuildJoinRequestUpdate events.
+func (eh guildJoinRequestUpdateEventHandler) Type() string {
+	return guildJoinRequestUpdateEventType
+}
+
+// New returns a new instance of GuildJoinRequestUpdate.
+func (eh guildJoinRequestUpdateEventHandler) New() interface{} {
+	return &GuildJoinRequestUpdate{}
+}
+
+// Handle is the handler for GuildJoinRequestUpdate events.
+func (eh guildJoinRequestUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*GuildJoinRequestUpdate); ok {
 		eh(s, t)
 	}
 }
@@ -908,6 +1133,26 @@ func (eh inviteDeleteEventHandler) Handle(s *Session, i interface{}) {
 	}
 }
 
+// messageAckEventHandler is an event handler for MessageAck events.
+type messageAckEventHandler func(*Session, *MessageAck)
+
+// Type returns the event type for MessageAck events.
+func (eh messageAckEventHandler) Type() string {
+	return messageAckEventType
+}
+
+// New returns a new instance of MessageAck.
+func (eh messageAckEventHandler) New() interface{} {
+	return &MessageAck{}
+}
+
+// Handle is the handler for MessageAck events.
+func (eh messageAckEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*MessageAck); ok {
+		eh(s, t)
+	}
+}
+
 // messageCreateEventHandler is an event handler for MessageCreate events.
 type messageCreateEventHandler func(*Session, *MessageCreate)
 
@@ -1108,6 +1353,46 @@ func (eh messageUpdateEventHandler) Handle(s *Session, i interface{}) {
 	}
 }
 
+// passiveUpdateV1EventHandler is an event handler for PassiveUpdateV1 events.
+type passiveUpdateV1EventHandler func(*Session, *PassiveUpdateV1)
+
+// Type returns the event type for PassiveUpdateV1 events.
+func (eh passiveUpdateV1EventHandler) Type() string {
+	return passiveUpdateV1EventType
+}
+
+// New returns a new instance of PassiveUpdateV1.
+func (eh passiveUpdateV1EventHandler) New() interface{} {
+	return &PassiveUpdateV1{}
+}
+
+// Handle is the handler for PassiveUpdateV1 events.
+func (eh passiveUpdateV1EventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*PassiveUpdateV1); ok {
+		eh(s, t)
+	}
+}
+
+// passiveUpdateV2EventHandler is an event handler for PassiveUpdateV2 events.
+type passiveUpdateV2EventHandler func(*Session, *PassiveUpdateV2)
+
+// Type returns the event type for PassiveUpdateV2 events.
+func (eh passiveUpdateV2EventHandler) Type() string {
+	return passiveUpdateV2EventType
+}
+
+// New returns a new instance of PassiveUpdateV2.
+func (eh passiveUpdateV2EventHandler) New() interface{} {
+	return &PassiveUpdateV2{}
+}
+
+// Handle is the handler for PassiveUpdateV2 events.
+func (eh passiveUpdateV2EventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*PassiveUpdateV2); ok {
+		eh(s, t)
+	}
+}
+
 // presenceUpdateEventHandler is an event handler for PresenceUpdate events.
 type presenceUpdateEventHandler func(*Session, *PresenceUpdate)
 
@@ -1183,6 +1468,86 @@ func (eh readyEventHandler) Handle(s *Session, i interface{}) {
 	}
 }
 
+// readySupplementalEventHandler is an event handler for ReadySupplemental events.
+type readySupplementalEventHandler func(*Session, *ReadySupplemental)
+
+// Type returns the event type for ReadySupplemental events.
+func (eh readySupplementalEventHandler) Type() string {
+	return readySupplementalEventType
+}
+
+// New returns a new instance of ReadySupplemental.
+func (eh readySupplementalEventHandler) New() interface{} {
+	return &ReadySupplemental{}
+}
+
+// Handle is the handler for ReadySupplemental events.
+func (eh readySupplementalEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*ReadySupplemental); ok {
+		eh(s, t)
+	}
+}
+
+// relationshipAddEventHandler is an event handler for RelationshipAdd events.
+type relationshipAddEventHandler func(*Session, *RelationshipAdd)
+
+// Type returns the event type for RelationshipAdd events.
+func (eh relationshipAddEventHandler) Type() string {
+	return relationshipAddEventType
+}
+
+// New returns a new instance of RelationshipAdd.
+func (eh relationshipAddEventHandler) New() interface{} {
+	return &RelationshipAdd{}
+}
+
+// Handle is the handler for RelationshipAdd events.
+func (eh relationshipAddEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*RelationshipAdd); ok {
+		eh(s, t)
+	}
+}
+
+// relationshipRemoveEventHandler is an event handler for RelationshipRemove events.
+type relationshipRemoveEventHandler func(*Session, *RelationshipRemove)
+
+// Type returns the event type for RelationshipRemove events.
+func (eh relationshipRemoveEventHandler) Type() string {
+	return relationshipRemoveEventType
+}
+
+// New returns a new instance of RelationshipRemove.
+func (eh relationshipRemoveEventHandler) New() interface{} {
+	return &RelationshipRemove{}
+}
+
+// Handle is the handler for RelationshipRemove events.
+func (eh relationshipRemoveEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*RelationshipRemove); ok {
+		eh(s, t)
+	}
+}
+
+// relationshipUpdateEventHandler is an event handler for RelationshipUpdate events.
+type relationshipUpdateEventHandler func(*Session, *RelationshipUpdate)
+
+// Type returns the event type for RelationshipUpdate events.
+func (eh relationshipUpdateEventHandler) Type() string {
+	return relationshipUpdateEventType
+}
+
+// New returns a new instance of RelationshipUpdate.
+func (eh relationshipUpdateEventHandler) New() interface{} {
+	return &RelationshipUpdate{}
+}
+
+// Handle is the handler for RelationshipUpdate events.
+func (eh relationshipUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*RelationshipUpdate); ok {
+		eh(s, t)
+	}
+}
+
 // resumedEventHandler is an event handler for Resumed events.
 type resumedEventHandler func(*Session, *Resumed)
 
@@ -1199,6 +1564,66 @@ func (eh resumedEventHandler) New() interface{} {
 // Handle is the handler for Resumed events.
 func (eh resumedEventHandler) Handle(s *Session, i interface{}) {
 	if t, ok := i.(*Resumed); ok {
+		eh(s, t)
+	}
+}
+
+// savedMessageCreateEventHandler is an event handler for SavedMessageCreate events.
+type savedMessageCreateEventHandler func(*Session, *SavedMessageCreate)
+
+// Type returns the event type for SavedMessageCreate events.
+func (eh savedMessageCreateEventHandler) Type() string {
+	return savedMessageCreateEventType
+}
+
+// New returns a new instance of SavedMessageCreate.
+func (eh savedMessageCreateEventHandler) New() interface{} {
+	return &SavedMessageCreate{}
+}
+
+// Handle is the handler for SavedMessageCreate events.
+func (eh savedMessageCreateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*SavedMessageCreate); ok {
+		eh(s, t)
+	}
+}
+
+// savedMessageDeleteEventHandler is an event handler for SavedMessageDelete events.
+type savedMessageDeleteEventHandler func(*Session, *SavedMessageDelete)
+
+// Type returns the event type for SavedMessageDelete events.
+func (eh savedMessageDeleteEventHandler) Type() string {
+	return savedMessageDeleteEventType
+}
+
+// New returns a new instance of SavedMessageDelete.
+func (eh savedMessageDeleteEventHandler) New() interface{} {
+	return &SavedMessageDelete{}
+}
+
+// Handle is the handler for SavedMessageDelete events.
+func (eh savedMessageDeleteEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*SavedMessageDelete); ok {
+		eh(s, t)
+	}
+}
+
+// sessionsReplaceEventHandler is an event handler for SessionsReplace events.
+type sessionsReplaceEventHandler func(*Session, *SessionsReplace)
+
+// Type returns the event type for SessionsReplace events.
+func (eh sessionsReplaceEventHandler) Type() string {
+	return sessionsReplaceEventType
+}
+
+// New returns a new instance of SessionsReplace.
+func (eh sessionsReplaceEventHandler) New() interface{} {
+	return &SessionsReplace{}
+}
+
+// Handle is the handler for SessionsReplace events.
+func (eh sessionsReplaceEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*SessionsReplace); ok {
 		eh(s, t)
 	}
 }
@@ -1463,6 +1888,106 @@ func (eh typingStartEventHandler) Handle(s *Session, i interface{}) {
 	}
 }
 
+// userApplicationUpdateEventHandler is an event handler for UserApplicationUpdate events.
+type userApplicationUpdateEventHandler func(*Session, *UserApplicationUpdate)
+
+// Type returns the event type for UserApplicationUpdate events.
+func (eh userApplicationUpdateEventHandler) Type() string {
+	return userApplicationUpdateEventType
+}
+
+// New returns a new instance of UserApplicationUpdate.
+func (eh userApplicationUpdateEventHandler) New() interface{} {
+	return &UserApplicationUpdate{}
+}
+
+// Handle is the handler for UserApplicationUpdate events.
+func (eh userApplicationUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*UserApplicationUpdate); ok {
+		eh(s, t)
+	}
+}
+
+// userConnectionsUpdateEventHandler is an event handler for UserConnectionsUpdate events.
+type userConnectionsUpdateEventHandler func(*Session, *UserConnectionsUpdate)
+
+// Type returns the event type for UserConnectionsUpdate events.
+func (eh userConnectionsUpdateEventHandler) Type() string {
+	return userConnectionsUpdateEventType
+}
+
+// New returns a new instance of UserConnectionsUpdate.
+func (eh userConnectionsUpdateEventHandler) New() interface{} {
+	return &UserConnectionsUpdate{}
+}
+
+// Handle is the handler for UserConnectionsUpdate events.
+func (eh userConnectionsUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*UserConnectionsUpdate); ok {
+		eh(s, t)
+	}
+}
+
+// userGuildSettingsUpdateEventHandler is an event handler for UserGuildSettingsUpdate events.
+type userGuildSettingsUpdateEventHandler func(*Session, *UserGuildSettingsUpdate)
+
+// Type returns the event type for UserGuildSettingsUpdate events.
+func (eh userGuildSettingsUpdateEventHandler) Type() string {
+	return userGuildSettingsUpdateEventType
+}
+
+// New returns a new instance of UserGuildSettingsUpdate.
+func (eh userGuildSettingsUpdateEventHandler) New() interface{} {
+	return &UserGuildSettingsUpdate{}
+}
+
+// Handle is the handler for UserGuildSettingsUpdate events.
+func (eh userGuildSettingsUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*UserGuildSettingsUpdate); ok {
+		eh(s, t)
+	}
+}
+
+// userNoteUpdateEventHandler is an event handler for UserNoteUpdate events.
+type userNoteUpdateEventHandler func(*Session, *UserNoteUpdate)
+
+// Type returns the event type for UserNoteUpdate events.
+func (eh userNoteUpdateEventHandler) Type() string {
+	return userNoteUpdateEventType
+}
+
+// New returns a new instance of UserNoteUpdate.
+func (eh userNoteUpdateEventHandler) New() interface{} {
+	return &UserNoteUpdate{}
+}
+
+// Handle is the handler for UserNoteUpdate events.
+func (eh userNoteUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*UserNoteUpdate); ok {
+		eh(s, t)
+	}
+}
+
+// userSettingsUpdateEventHandler is an event handler for UserSettingsUpdate events.
+type userSettingsUpdateEventHandler func(*Session, *UserSettingsUpdate)
+
+// Type returns the event type for UserSettingsUpdate events.
+func (eh userSettingsUpdateEventHandler) Type() string {
+	return userSettingsUpdateEventType
+}
+
+// New returns a new instance of UserSettingsUpdate.
+func (eh userSettingsUpdateEventHandler) New() interface{} {
+	return &UserSettingsUpdate{}
+}
+
+// Handle is the handler for UserSettingsUpdate events.
+func (eh userSettingsUpdateEventHandler) Handle(s *Session, i interface{}) {
+	if t, ok := i.(*UserSettingsUpdate); ok {
+		eh(s, t)
+	}
+}
+
 // userUpdateEventHandler is an event handler for UserUpdate events.
 type userUpdateEventHandler func(*Session, *UserUpdate)
 
@@ -1549,6 +2074,8 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return interfaceEventHandler(v)
 	case func(*Session, *ApplicationCommandPermissionsUpdate):
 		return applicationCommandPermissionsUpdateEventHandler(v)
+	case func(*Session, *AuthSessionChange):
+		return authSessionChangeEventHandler(v)
 	case func(*Session, *AutoModerationActionExecution):
 		return autoModerationActionExecutionEventHandler(v)
 	case func(*Session, *AutoModerationRuleCreate):
@@ -1563,10 +2090,18 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return channelDeleteEventHandler(v)
 	case func(*Session, *ChannelPinsUpdate):
 		return channelPinsUpdateEventHandler(v)
+	case func(*Session, *ChannelRecipientAdd):
+		return channelRecipientAddEventHandler(v)
+	case func(*Session, *ChannelRecipientRemove):
+		return channelRecipientRemoveEventHandler(v)
+	case func(*Session, *ChannelUnreadUpdate):
+		return channelUnreadUpdateEventHandler(v)
 	case func(*Session, *ChannelUpdate):
 		return channelUpdateEventHandler(v)
 	case func(*Session, *Connect):
 		return connectEventHandler(v)
+	case func(*Session, *DeletedEntityIds):
+		return deletedEntityIdsEventHandler(v)
 	case func(*Session, *Disconnect):
 		return disconnectEventHandler(v)
 	case func(*Session, *EntitlementCreate):
@@ -1577,6 +2112,10 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return entitlementUpdateEventHandler(v)
 	case func(*Session, *Event):
 		return eventEventHandler(v)
+	case func(*Session, *GameRelationshipAdd):
+		return gameRelationshipAddEventHandler(v)
+	case func(*Session, *GameRelationshipRemove):
+		return gameRelationshipRemoveEventHandler(v)
 	case func(*Session, *GuildAuditLogEntryCreate):
 		return guildAuditLogEntryCreateEventHandler(v)
 	case func(*Session, *GuildBanAdd):
@@ -1591,6 +2130,12 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return guildEmojisUpdateEventHandler(v)
 	case func(*Session, *GuildIntegrationsUpdate):
 		return guildIntegrationsUpdateEventHandler(v)
+	case func(*Session, *GuildJoinRequestCreate):
+		return guildJoinRequestCreateEventHandler(v)
+	case func(*Session, *GuildJoinRequestDelete):
+		return guildJoinRequestDeleteEventHandler(v)
+	case func(*Session, *GuildJoinRequestUpdate):
+		return guildJoinRequestUpdateEventHandler(v)
 	case func(*Session, *GuildMemberAdd):
 		return guildMemberAddEventHandler(v)
 	case func(*Session, *GuildMemberRemove):
@@ -1631,6 +2176,8 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return inviteCreateEventHandler(v)
 	case func(*Session, *InviteDelete):
 		return inviteDeleteEventHandler(v)
+	case func(*Session, *MessageAck):
+		return messageAckEventHandler(v)
 	case func(*Session, *MessageCreate):
 		return messageCreateEventHandler(v)
 	case func(*Session, *MessageDelete):
@@ -1651,6 +2198,10 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return messageReactionRemoveEmojiEventHandler(v)
 	case func(*Session, *MessageUpdate):
 		return messageUpdateEventHandler(v)
+	case func(*Session, *PassiveUpdateV1):
+		return passiveUpdateV1EventHandler(v)
+	case func(*Session, *PassiveUpdateV2):
+		return passiveUpdateV2EventHandler(v)
 	case func(*Session, *PresenceUpdate):
 		return presenceUpdateEventHandler(v)
 	case func(*Session, *PresencesReplace):
@@ -1659,8 +2210,22 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return rateLimitEventHandler(v)
 	case func(*Session, *Ready):
 		return readyEventHandler(v)
+	case func(*Session, *ReadySupplemental):
+		return readySupplementalEventHandler(v)
+	case func(*Session, *RelationshipAdd):
+		return relationshipAddEventHandler(v)
+	case func(*Session, *RelationshipRemove):
+		return relationshipRemoveEventHandler(v)
+	case func(*Session, *RelationshipUpdate):
+		return relationshipUpdateEventHandler(v)
 	case func(*Session, *Resumed):
 		return resumedEventHandler(v)
+	case func(*Session, *SavedMessageCreate):
+		return savedMessageCreateEventHandler(v)
+	case func(*Session, *SavedMessageDelete):
+		return savedMessageDeleteEventHandler(v)
+	case func(*Session, *SessionsReplace):
+		return sessionsReplaceEventHandler(v)
 	case func(*Session, *StageInstanceEventCreate):
 		return stageInstanceEventCreateEventHandler(v)
 	case func(*Session, *StageInstanceEventDelete):
@@ -1687,6 +2252,16 @@ func handlerForInterface(handler interface{}) EventHandler {
 		return threadUpdateEventHandler(v)
 	case func(*Session, *TypingStart):
 		return typingStartEventHandler(v)
+	case func(*Session, *UserApplicationUpdate):
+		return userApplicationUpdateEventHandler(v)
+	case func(*Session, *UserConnectionsUpdate):
+		return userConnectionsUpdateEventHandler(v)
+	case func(*Session, *UserGuildSettingsUpdate):
+		return userGuildSettingsUpdateEventHandler(v)
+	case func(*Session, *UserNoteUpdate):
+		return userNoteUpdateEventHandler(v)
+	case func(*Session, *UserSettingsUpdate):
+		return userSettingsUpdateEventHandler(v)
 	case func(*Session, *UserUpdate):
 		return userUpdateEventHandler(v)
 	case func(*Session, *VoiceServerUpdate):
@@ -1702,6 +2277,7 @@ func handlerForInterface(handler interface{}) EventHandler {
 
 func init() {
 	registerInterfaceProvider(applicationCommandPermissionsUpdateEventHandler(nil))
+	registerInterfaceProvider(authSessionChangeEventHandler(nil))
 	registerInterfaceProvider(autoModerationActionExecutionEventHandler(nil))
 	registerInterfaceProvider(autoModerationRuleCreateEventHandler(nil))
 	registerInterfaceProvider(autoModerationRuleDeleteEventHandler(nil))
@@ -1709,10 +2285,16 @@ func init() {
 	registerInterfaceProvider(channelCreateEventHandler(nil))
 	registerInterfaceProvider(channelDeleteEventHandler(nil))
 	registerInterfaceProvider(channelPinsUpdateEventHandler(nil))
+	registerInterfaceProvider(channelRecipientAddEventHandler(nil))
+	registerInterfaceProvider(channelRecipientRemoveEventHandler(nil))
+	registerInterfaceProvider(channelUnreadUpdateEventHandler(nil))
 	registerInterfaceProvider(channelUpdateEventHandler(nil))
+	registerInterfaceProvider(deletedEntityIdsEventHandler(nil))
 	registerInterfaceProvider(entitlementCreateEventHandler(nil))
 	registerInterfaceProvider(entitlementDeleteEventHandler(nil))
 	registerInterfaceProvider(entitlementUpdateEventHandler(nil))
+	registerInterfaceProvider(gameRelationshipAddEventHandler(nil))
+	registerInterfaceProvider(gameRelationshipRemoveEventHandler(nil))
 	registerInterfaceProvider(guildAuditLogEntryCreateEventHandler(nil))
 	registerInterfaceProvider(guildBanAddEventHandler(nil))
 	registerInterfaceProvider(guildBanRemoveEventHandler(nil))
@@ -1720,6 +2302,9 @@ func init() {
 	registerInterfaceProvider(guildDeleteEventHandler(nil))
 	registerInterfaceProvider(guildEmojisUpdateEventHandler(nil))
 	registerInterfaceProvider(guildIntegrationsUpdateEventHandler(nil))
+	registerInterfaceProvider(guildJoinRequestCreateEventHandler(nil))
+	registerInterfaceProvider(guildJoinRequestDeleteEventHandler(nil))
+	registerInterfaceProvider(guildJoinRequestUpdateEventHandler(nil))
 	registerInterfaceProvider(guildMemberAddEventHandler(nil))
 	registerInterfaceProvider(guildMemberRemoveEventHandler(nil))
 	registerInterfaceProvider(guildMemberUpdateEventHandler(nil))
@@ -1740,6 +2325,7 @@ func init() {
 	registerInterfaceProvider(interactionCreateEventHandler(nil))
 	registerInterfaceProvider(inviteCreateEventHandler(nil))
 	registerInterfaceProvider(inviteDeleteEventHandler(nil))
+	registerInterfaceProvider(messageAckEventHandler(nil))
 	registerInterfaceProvider(messageCreateEventHandler(nil))
 	registerInterfaceProvider(messageDeleteEventHandler(nil))
 	registerInterfaceProvider(messageDeleteBulkEventHandler(nil))
@@ -1750,10 +2336,19 @@ func init() {
 	registerInterfaceProvider(messageReactionRemoveAllEventHandler(nil))
 	registerInterfaceProvider(messageReactionRemoveEmojiEventHandler(nil))
 	registerInterfaceProvider(messageUpdateEventHandler(nil))
+	registerInterfaceProvider(passiveUpdateV1EventHandler(nil))
+	registerInterfaceProvider(passiveUpdateV2EventHandler(nil))
 	registerInterfaceProvider(presenceUpdateEventHandler(nil))
 	registerInterfaceProvider(presencesReplaceEventHandler(nil))
 	registerInterfaceProvider(readyEventHandler(nil))
+	registerInterfaceProvider(readySupplementalEventHandler(nil))
+	registerInterfaceProvider(relationshipAddEventHandler(nil))
+	registerInterfaceProvider(relationshipRemoveEventHandler(nil))
+	registerInterfaceProvider(relationshipUpdateEventHandler(nil))
 	registerInterfaceProvider(resumedEventHandler(nil))
+	registerInterfaceProvider(savedMessageCreateEventHandler(nil))
+	registerInterfaceProvider(savedMessageDeleteEventHandler(nil))
+	registerInterfaceProvider(sessionsReplaceEventHandler(nil))
 	registerInterfaceProvider(stageInstanceEventCreateEventHandler(nil))
 	registerInterfaceProvider(stageInstanceEventDeleteEventHandler(nil))
 	registerInterfaceProvider(stageInstanceEventUpdateEventHandler(nil))
@@ -1767,6 +2362,11 @@ func init() {
 	registerInterfaceProvider(threadMembersUpdateEventHandler(nil))
 	registerInterfaceProvider(threadUpdateEventHandler(nil))
 	registerInterfaceProvider(typingStartEventHandler(nil))
+	registerInterfaceProvider(userApplicationUpdateEventHandler(nil))
+	registerInterfaceProvider(userConnectionsUpdateEventHandler(nil))
+	registerInterfaceProvider(userGuildSettingsUpdateEventHandler(nil))
+	registerInterfaceProvider(userNoteUpdateEventHandler(nil))
+	registerInterfaceProvider(userSettingsUpdateEventHandler(nil))
 	registerInterfaceProvider(userUpdateEventHandler(nil))
 	registerInterfaceProvider(voiceServerUpdateEventHandler(nil))
 	registerInterfaceProvider(voiceStateUpdateEventHandler(nil))

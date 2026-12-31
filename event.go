@@ -102,12 +102,14 @@ func (s *Session) addEventHandlerOnce(eventHandler EventHandler) func() {
 // to a struct corresponding to the event for which you want to listen.
 //
 // eg:
-//     Session.AddHandler(func(s *discordgo.Session, m *discordgo.MessageCreate) {
-//     })
+//
+//	Session.AddHandler(func(s *discordgo.Session, m *discordgo.MessageCreate) {
+//	})
 //
 // or:
-//     Session.AddHandler(func(s *discordgo.Session, m *discordgo.PresenceUpdate) {
-//     })
+//
+//	Session.AddHandler(func(s *discordgo.Session, m *discordgo.PresenceUpdate) {
+//	})
 //
 // List of events can be found at this page, with corresponding names in the
 // library for each event: https://discord.com/developers/docs/topics/gateway#event-names
@@ -224,6 +226,8 @@ func (s *Session) onInterface(i interface{}) {
 			setGuildIds(g)
 		}
 		s.onReady(t)
+	case *ReadySupplemental:
+		s.onReadySupplemental(t)
 	case *GuildCreate:
 		setGuildIds(t.Guild)
 	case *GuildUpdate:
@@ -247,4 +251,39 @@ func (s *Session) onReady(r *Ready) {
 
 	// Store the ResumeGatewayURL within the Session struct.
 	s.resumeGatewayURL = r.ResumeGatewayURL
+
+	if r.AuthToken != "" && s.Account == AccountUser {
+		s.Lock()
+		s.Token = r.AuthToken
+		s.Identify.Token = r.AuthToken
+		s.Unlock()
+	}
+	if s.Account == AccountUser {
+		s.cacheClientStateFromReady(r)
+		if s.State != nil {
+			s.State.applyUserReady(r)
+		}
+	}
+}
+
+func (s *Session) onReadySupplemental(r *ReadySupplemental) {
+	if s.Account == AccountUser && s.State != nil {
+		_ = s.State.applyReadySupplemental(r)
+	}
+}
+
+// cacheClientStateFromReady updates the cached client-state sent on user
+// Identify from the READY payload.
+func (s *Session) cacheClientStateFromReady(r *Ready) {
+	if r == nil {
+		return
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.Identify.ClientState == nil {
+		s.Identify.ClientState = &IdentifyClientState{}
+	}
+	if r.APICodeVersion != 0 {
+		s.Identify.ClientState.APICodeVersion = r.APICodeVersion
+	}
 }

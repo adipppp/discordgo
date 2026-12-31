@@ -13,6 +13,7 @@
 package discordgo
 
 import (
+	"encoding/json"
 	"errors"
 	"sort"
 	"sync"
@@ -36,6 +37,12 @@ var ErrMessageIncompletePermissions = errors.New("message incomplete, unable to 
 type State struct {
 	sync.RWMutex
 	Ready
+
+	// User-account state additions.
+	relationshipMap          map[string]*Relationship
+	readStateVersion         int
+	userGuildSettingsVersion int
+	userSettingsVersion      int
 
 	// MaxMessageCount represents how many messages per channel the state will store.
 	MaxMessageCount    int
@@ -79,9 +86,159 @@ func NewState() *State {
 func (s *State) createMemberMap(guild *Guild) {
 	members := make(map[string]*Member)
 	for _, m := range guild.Members {
-		members[m.User.ID] = m
+		members[m.userID()] = m
 	}
 	s.memberMap[guild.ID] = members
+}
+
+// applyUserReady hydrates deduped user members and caches user-only READY data.
+func (s *State) applyUserReady(r *Ready) {
+	if s == nil || r == nil {
+		return
+	}
+	s.Lock()
+	defer s.Unlock()
+	if err := hydrateDedupedMembers(r); err != nil {
+		return
+	}
+	for _, rel := range r.Relationships {
+		if rel != nil {
+			if s.relationshipMap == nil {
+				s.relationshipMap = map[string]*Relationship{}
+			}
+			s.relationshipMap[rel.ID] = rel
+		}
+	}
+}
+
+// applyReadySupplemental merges the late-arriving PRIORITIZED_READY_PAYLOAD data.
+func (s *State) applyReadySupplemental(r *ReadySupplemental) error {
+	if s == nil {
+		return ErrNilState
+	}
+	if r == nil {
+		return nil
+	}
+	s.Lock()
+	defer s.Unlock()
+	if len(r.MergedMembers) > 0 {
+		var merged [][]*Member
+		if err := json.Unmarshal(r.MergedMembers, &merged); err == nil {
+			for i, row := range merged {
+				if i >= len(s.Guilds) {
+					break
+				}
+				g := s.Guilds[i]
+				if g == nil {
+					continue
+				}
+				raw, _ := json.Marshal(row)
+				g.MergedMembers = raw
+				s.mergeMergedMembers(g)
+				if g.Members != nil {
+					s.createMemberMap(g)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func hydrateDedupedMembers(r *Ready) error {
+	if r == nil {
+		return nil
+	}
+	users := make(map[string]*User, len(r.Users))
+	for _, u := range r.Users {
+		if u != nil {
+			users[u.ID] = u
+		}
+	}
+	for _, g := range r.Guilds {
+		if g == nil {
+			continue
+		}
+		for _, m := range g.Members {
+			if m == nil {
+				continue
+			}
+			if m.User != nil {
+				if m.UserID == "" {
+					m.UserID = m.User.ID
+				}
+				continue
+			}
+			if m.UserID == "" {
+				continue
+			}
+			if u, ok := users[m.UserID]; ok {
+				m.User = u
+			}
+		}
+	}
+	return nil
+}
+
+// mergeMergedMembers merges deduped members supplied via merged_members into a
+// guild and links them by user ID.
+func (s *State) mergeMergedMembers(guild *Guild) {
+	if guild == nil || len(guild.MergedMembers) == 0 {
+		return
+	}
+	members := decodeMergedMembers(guild.MergedMembers)
+	if len(members) == 0 {
+		return
+	}
+	existing := make(map[string]*Member, len(guild.Members))
+	for _, m := range guild.Members {
+		if m == nil {
+			continue
+		}
+		if m.UserID == "" {
+			m.UserID = m.userID()
+		}
+		existing[m.userID()] = m
+	}
+	for _, m := range members {
+		if m == nil {
+			continue
+		}
+		if m.GuildID == "" {
+			m.GuildID = guild.ID
+		}
+		uid := m.userID()
+		if uid == "" {
+			guild.Members = append(guild.Members, m)
+			continue
+		}
+		if ex, ok := existing[uid]; ok && ex != nil {
+			if ex.User == nil && m.User != nil {
+				ex.User = m.User
+			}
+			if ex.UserID == "" {
+				ex.UserID = uid
+			}
+			continue
+		}
+		existing[uid] = m
+		guild.Members = append(guild.Members, m)
+	}
+}
+
+func decodeMergedMembers(raw json.RawMessage) []*Member {
+	var flat []*Member
+	if err := json.Unmarshal(raw, &flat); err == nil {
+		return flat
+	}
+	var nested [][]*Member
+	if err := json.Unmarshal(raw, &nested); err == nil {
+		out := make([]*Member, 0, len(nested))
+		for _, row := range nested {
+			out = append(out, row...)
+		}
+		return out
+	}
+	return nil
 }
 
 // GuildAdd adds a guild to the current world state, or
@@ -103,6 +260,9 @@ func (s *State) GuildAdd(guild *Guild) error {
 	for _, t := range guild.Threads {
 		s.channelMap[t.ID] = t
 	}
+
+	// Merge deduped members supplied via merged_members, linking user IDs.
+	s.mergeMergedMembers(guild)
 
 	// If this guild contains a new member slice, we must regenerate the member map so the pointers stay valid
 	if guild.Members != nil {
@@ -177,8 +337,9 @@ func (s *State) GuildRemove(guild *Guild) error {
 
 // Guild gets a guild by ID.
 // Useful for querying if @me is in a guild:
-//    _, err := discordgo.Session.State.Guild(guildID)
-//	  isInGuild := err == nil
+//
+//	   _, err := discordgo.Session.State.Guild(guildID)
+//		  isInGuild := err == nil
 func (s *State) Guild(guildID string) (*Guild, error) {
 	if s == nil {
 		return nil, ErrNilState
@@ -317,9 +478,9 @@ func (s *State) memberAdd(member *Member) error {
 		return ErrStateNotFound
 	}
 
-	m, ok := members[member.User.ID]
+	m, ok := members[member.userID()]
 	if !ok {
-		members[member.User.ID] = member
+		members[member.userID()] = member
 		guild.Members = append(guild.Members, member)
 	} else {
 		// We are about to replace `m` in the state with `member`, but first we need to
@@ -364,14 +525,15 @@ func (s *State) MemberRemove(member *Member) error {
 		return ErrStateNotFound
 	}
 
-	_, ok = members[member.User.ID]
+	uid := member.userID()
+	_, ok = members[uid]
 	if !ok {
 		return ErrStateNotFound
 	}
-	delete(members, member.User.ID)
+	delete(members, uid)
 
 	for i, m := range guild.Members {
-		if m.User.ID == member.User.ID {
+		if m.userID() == uid {
 			guild.Members = append(guild.Members[:i], guild.Members[i+1:]...)
 			return nil
 		}
@@ -916,6 +1078,22 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 	s.Lock()
 	defer s.Unlock()
 
+	if se.Account == AccountUser {
+		// DEDUPE_USER_OBJECTS replaces embedded User objects with user_id and
+		// moves users into r.Users. Rehydrate members before exposing State.
+		if err := hydrateDedupedMembers(r); err != nil {
+			return err
+		}
+		for _, rel := range r.Relationships {
+			if rel != nil {
+				if s.relationshipMap == nil {
+					s.relationshipMap = map[string]*Relationship{}
+				}
+				s.relationshipMap[rel.ID] = rel
+			}
+		}
+	}
+
 	// We must track at least the current user for Voice, even
 	// if state is disabled, store the bare essentials.
 	if !se.StateEnabled {
@@ -959,6 +1137,10 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 	r, ok := i.(*Ready)
 	if ok {
 		return s.onReady(se, r)
+	}
+
+	if supplemental, ok := i.(*ReadySupplemental); ok {
+		return s.applyReadySupplemental(supplemental)
 	}
 
 	if !se.StateEnabled {

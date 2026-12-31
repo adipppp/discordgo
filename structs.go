@@ -33,6 +33,14 @@ type Session struct {
 	// TODO: Remove Below, Deprecated, Use Identify struct
 	Token string
 
+	// Account distinguishes bot and user sessions.
+	Account AccountType
+
+	// Identity supplies coherent user-client snapshots.
+	Identity   IdentityProvider
+	identityMu sync.RWMutex
+	identity   IdentitySnapshot
+
 	MFA bool
 
 	// Debug for printing JSON request/responses
@@ -51,6 +59,13 @@ type Session struct {
 	// Identify is sent during initial handshake with the discord gateway.
 	// https://discord.com/developers/docs/topics/gateway#identify
 	Identify Identify
+
+	// lastGatewayClose records the close frame from Discord so callers can
+	// inspect 4004/4012-4014 failures and avoid blind reconnect loops.
+	lastGatewayClose *GatewayCloseError
+
+	// qosInitializedAt is the Unix millisecond time used by Opcode 41.
+	qosInitializedAt int64
 
 	// TODO: Remove Below, Deprecated, Use Identify struct
 	// Should the session request compressed websocket data.
@@ -829,6 +844,10 @@ type Guild struct {
 	// update events, and thus is only present in state-cached guilds.
 	Members []*Member `json:"members"`
 
+	// Present when DEDUPE_USER_OBJECTS is enabled: array[array[member]] in the
+	// same order as guilds. Members reference user_id instead of embedding User.
+	MergedMembers json.RawMessage `json:"merged_members,omitempty"`
+
 	// A list of partial presence objects for members in the guild.
 	// This field is only present in GUILD_CREATE events and websocket
 	// update events, and thus is only present in state-cached guilds.
@@ -1583,6 +1602,10 @@ type Member struct {
 	// The underlying user on which the member is based.
 	User *User `json:"user"`
 
+	// Present with DEDUPE_USER_OBJECTS: member.User is omitted and the user is
+	// looked up from the READY/ReadySupplemental users collection.
+	UserID string `json:"user_id,omitempty"`
+
 	// A list of IDs of the roles which are possessed by the member.
 	Roles []string `json:"roles"`
 
@@ -1604,9 +1627,17 @@ type Member struct {
 	CommunicationDisabledUntil *time.Time `json:"communication_disabled_until"`
 }
 
+// userID returns the member's user ID whether it was embedded or deduped.
+func (m *Member) userID() string {
+	if m.User != nil {
+		return m.User.ID
+	}
+	return m.UserID
+}
+
 // Mention creates a member mention
 func (m *Member) Mention() string {
-	return "<@!" + m.User.ID + ">"
+	return "<@!" + m.userID() + ">"
 }
 
 // AvatarURL returns the URL of the member's avatar
@@ -1616,11 +1647,15 @@ func (m *Member) Mention() string {
 //	         be added to the URL.
 func (m *Member) AvatarURL(size string) string {
 	if m.Avatar == "" {
+		if m.User == nil {
+			return ""
+		}
 		return m.User.AvatarURL(size)
 	}
 	// The default/empty avatar case should be handled by the above condition
-	return avatarURL(m.Avatar, "", EndpointGuildMemberAvatar(m.GuildID, m.User.ID, m.Avatar),
-		EndpointGuildMemberAvatarAnimated(m.GuildID, m.User.ID, m.Avatar), size)
+	uid := m.userID()
+	return avatarURL(m.Avatar, "", EndpointGuildMemberAvatar(m.GuildID, uid, m.Avatar),
+		EndpointGuildMemberAvatarAnimated(m.GuildID, uid, m.Avatar), size)
 
 }
 
@@ -1630,12 +1665,16 @@ func (m *Member) AvatarURL(size string) string {
 //	         Image size can be any power of two between 16 and 4096.
 func (m *Member) BannerURL(size string) string {
 	if m.Banner == "" {
+		if m.User == nil {
+			return ""
+		}
 		return m.User.BannerURL(size)
 	}
+	uid := m.userID()
 	return bannerURL(
 		m.Banner,
-		EndpointGuildMemberBanner(m.GuildID, m.User.ID, m.Banner),
-		EndpointGuildMemberBannerAnimated(m.GuildID, m.User.ID, m.Banner),
+		EndpointGuildMemberBanner(m.GuildID, uid, m.Banner),
+		EndpointGuildMemberBannerAnimated(m.GuildID, uid, m.Banner),
 		size,
 	)
 }
@@ -1645,6 +1684,9 @@ func (m *Member) BannerURL(size string) string {
 func (m *Member) DisplayName() string {
 	if m.Nick != "" {
 		return m.Nick
+	}
+	if m.User == nil {
+		return ""
 	}
 	return m.User.DisplayName()
 }
@@ -2318,16 +2360,57 @@ type Identify struct {
 	Shard          *[2]int             `json:"shard,omitempty"`
 	Presence       GatewayStatusUpdate `json:"presence,omitempty"`
 	Intents        Intent              `json:"intents"`
+
+	Capabilities uint64               `json:"capabilities,omitempty"`
+	ClientState  *IdentifyClientState `json:"client_state,omitempty"`
+
+	// Undocumented client field observed in self-bot ecosystem reports
+	// (issue #954); keep as optional until Discord documents it.
+	QoSToken string `json:"qos_token,omitempty"`
 }
 
-// IdentifyProperties contains the "properties" portion of an Identify packet
-// https://discord.com/developers/docs/topics/gateway#identify-identify-connection-properties
+// IdentifyProperties contains the "properties" portion of an Identify packet.
+// The current Discord clients use non-prefixed fields; the old "$os",
+// "$browser", "$device" spellings are deprecated.
 type IdentifyProperties struct {
-	OS              string `json:"$os"`
-	Browser         string `json:"$browser"`
-	Device          string `json:"$device"`
-	Referer         string `json:"$referer"`
-	ReferringDomain string `json:"$referring_domain"`
+	OS                       string `json:"os,omitempty"`
+	Browser                  string `json:"browser,omitempty"`
+	Device                   string `json:"device,omitempty"`
+	OSVersion                string `json:"os_version,omitempty"`
+	OSArch                   string `json:"os_arch,omitempty"`
+	SystemLocale             string `json:"system_locale,omitempty"`
+	BrowserUserAgent         string `json:"browser_user_agent,omitempty"`
+	BrowserVersion           string `json:"browser_version,omitempty"`
+	ReleaseChannel           string `json:"release_channel,omitempty"`
+	ClientVersion            string `json:"client_version,omitempty"`
+	ClientBuildNumber        int    `json:"client_build_number,omitempty"`
+	NativeBuildNumber        int    `json:"native_build_number,omitempty"`
+	OSBuildRevision          string `json:"os_build_revision,omitempty"`
+	ClientLaunchID           string `json:"client_launch_id,omitempty"`
+	ClientAppState           string `json:"client_app_state,omitempty"`
+	LaunchSignature          string `json:"launch_signature,omitempty"`
+	ClientHeartbeatSessionID string `json:"client_heartbeat_session_id,omitempty"`
+}
+
+// IdentifyClientState is the client cache state sent on user Identify.
+type IdentifyClientState struct {
+	GuildVersions            map[string]int `json:"guild_versions,omitempty"`
+	HighestLastMessageID     string         `json:"highest_last_message_id,omitempty"`
+	ReadStateVersion         int            `json:"read_state_version,omitempty"`
+	UserGuildSettingsVersion int            `json:"user_guild_settings_version,omitempty"`
+	UserSettingsVersion      int            `json:"user_settings_version,omitempty"`
+	PrivateChannelsVersion   string         `json:"private_channels_version,omitempty"`
+	APICodeVersion           int            `json:"api_code_version,omitempty"`
+	InitialGuildID           string         `json:"initial_guild_id,omitempty"`
+}
+
+// Relationship is the user-account friend/block relationship model.
+type Relationship struct {
+	ID       string `json:"id"`
+	Type     int    `json:"type"`
+	User     *User  `json:"user,omitempty"`
+	Nickname string `json:"nickname,omitempty"`
+	Since    string `json:"since,omitempty"`
 }
 
 // StageInstance holds information about a live stage.

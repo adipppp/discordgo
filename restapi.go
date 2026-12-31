@@ -205,24 +205,21 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		return
 	}
 
-	// Not used on initial login..
-	// TODO: Verify if a login, otherwise complain about no-token
-	if s.Token != "" {
-		req.Header.Set("authorization", s.Token)
-	}
-
 	// Discord's API returns a 400 Bad Request is Content-Type is set, but the
 	// request body is empty.
 	if b != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
 
-	// TODO: Make a configurable static variable.
-	req.Header.Set("User-Agent", s.UserAgent)
+	s.applyAuthorizationAndIdentity(req)
 
 	cfg := newRequestConfig(s, req)
 	for _, opt := range options {
 		opt(cfg)
+	}
+	if s.Account == AccountUser && cfg.Client != s.Client {
+		bucket.Release(nil)
+		return nil, ErrUserTransportMismatch
 	}
 	req = cfg.Request
 
@@ -303,11 +300,22 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 			err = &RateLimitError{&RateLimit{TooManyRequests: &rl, URL: urlStr}}
 		}
 	case http.StatusUnauthorized:
+		if s.Account == AccountUser {
+			s.log(LogInformational, ErrUserUnauthorized.Error())
+			err = newRestError(req, resp, response)
+			return
+		}
 		if strings.Index(s.Token, "Bot ") != 0 {
 			s.log(LogInformational, ErrUnauthorized.Error())
 			err = ErrUnauthorized
 		}
-		fallthrough
+		err = newRestError(req, resp, response)
+		return
+	case http.StatusForbidden:
+		// 20001/20002 are per-endpoint auth/account-type failures. Do not
+		// retry them through the rate-limit retry path.
+		err = newRestError(req, resp, response)
+		return
 	default: // Error condition
 		err = newRestError(req, resp, response)
 	}
@@ -2297,6 +2305,10 @@ func (s *Session) Gateway(options ...RequestOption) (gateway string, err error) 
 
 // GatewayBot returns the websocket Gateway address and the recommended number of shards
 func (s *Session) GatewayBot(options ...RequestOption) (st *GatewayBotResponse, err error) {
+
+	if s.Account == AccountUser {
+		return nil, ErrUserEndpointUnsupported
+	}
 
 	response, err := s.RequestWithBucketID("GET", EndpointGatewayBot, nil, EndpointGatewayBot, options...)
 	if err != nil {

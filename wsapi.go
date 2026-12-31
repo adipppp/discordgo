@@ -86,6 +86,12 @@ func (s *Session) Open() error {
 	// Connect to the Gateway
 	s.log(LogInformational, "connecting to gateway %s", gateway)
 	header := http.Header{}
+	if s.Account == AccountUser {
+		snapshot := s.currentIdentitySnapshot()
+		for key, values := range snapshot.GatewayHeaderMap() {
+			header[key] = values
+		}
+	}
 	header.Add("accept-encoding", "zlib")
 	s.wsConn, _, err = s.Dialer.Dial(gateway, header)
 	if err != nil {
@@ -179,7 +185,7 @@ func (s *Session) Open() error {
 	// Now Discord should send us a READY or RESUMED packet.
 	mt, m, err = s.wsConn.ReadMessage()
 	if err != nil {
-		return err
+		return s.wrapGatewayReadError(err)
 	}
 	e, err = s.onEvent(mt, m)
 	if err != nil {
@@ -225,6 +231,17 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 		messageType, message, err := wsConn.ReadMessage()
 
 		if err != nil {
+
+			if s.Account == AccountUser {
+				if closeErr := parseGatewayClose(err); closeErr != nil {
+					s.recordGatewayClose(closeErr)
+					if isNonReconnectableGatewayClose(closeErr.Code) {
+						s.log(LogError, "gateway closed permanently: %s", closeErr)
+						_ = s.CloseWithCode(4000)
+						return
+					}
+				}
+			}
 
 			// Detect if we have been closed manually. If a Close() has already
 			// happened, the websocket we are listening on will be different to
@@ -295,6 +312,10 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 	var err error
 	ticker := time.NewTicker(heartbeatIntervalMsec * time.Millisecond)
 	defer ticker.Stop()
+	var lastTimeSpent time.Time
+	if s.Account == AccountUser {
+		lastTimeSpent = time.Now()
+	}
 
 	for {
 		s.RLock()
@@ -304,7 +325,37 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 		s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
 		s.wsMutex.Lock()
 		s.LastHeartbeatSent = time.Now().UTC()
-		err = wsConn.WriteJSON(heartbeatOp{1, sequence})
+		if s.Account == AccountUser {
+			snapshot := s.currentIdentitySnapshot()
+			reasons := snapshot.QoSReasons
+			if len(reasons) == 0 {
+				reasons = []string{"foregrounded"}
+			}
+			err = wsConn.WriteJSON(qosHeartbeatOp{
+				Op: 40,
+				Data: qosHeartbeatData{
+					Seq: &sequence,
+					QoS: qosPayload{
+						Ver:     31,
+						Active:  true,
+						Reasons: reasons,
+					},
+				},
+			})
+			if err == nil && time.Since(lastTimeSpent) >= 30*time.Minute {
+				err = wsConn.WriteJSON(updateTimeSpentOp{
+					Op: 41,
+					Data: updateTimeSpentData{
+						InitializationTimestamp: s.qosInitializedAt,
+						SessionID:               snapshot.Properties.ClientHeartbeatSessionID,
+						ClientLaunchID:          snapshot.Properties.ClientLaunchID,
+					},
+				})
+				lastTimeSpent = time.Now()
+			}
+		} else {
+			err = wsConn.WriteJSON(heartbeatOp{1, sequence})
+		}
 		s.wsMutex.Unlock()
 		if err != nil || time.Now().UTC().Sub(last) > (heartbeatIntervalMsec*FailedHeartbeatAcks) {
 			if err != nil {
@@ -617,7 +668,7 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Must immediately disconnect from gateway and reconnect to new gateway.
 	if e.Operation == 7 {
 		s.log(LogInformational, "Closing and reconnecting in response to Op7")
-		s.CloseWithCode(websocket.CloseServiceRestart)
+		s.closeForReconnect()
 		s.reconnect()
 		return e, nil
 	}
@@ -626,7 +677,7 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Must respond with a Identify packet.
 	if e.Operation == 9 {
 		s.log(LogInformational, "Closing and reconnecting in response to Op9")
-		s.CloseWithCode(websocket.CloseServiceRestart)
+		s.closeForReconnect()
 
 		var resumable bool
 		if err := json.Unmarshal(e.RawData, &resumable); err != nil {
@@ -714,10 +765,10 @@ type voiceChannelJoinOp struct {
 
 // ChannelVoiceJoin joins the session user to a voice channel.
 //
-//    gID     : Guild ID of the channel to join.
-//    cID     : Channel ID of the channel to join.
-//    mute    : If true, you will be set to muted upon joining.
-//    deaf    : If true, you will be set to deafened upon joining.
+//	gID     : Guild ID of the channel to join.
+//	cID     : Channel ID of the channel to join.
+//	mute    : If true, you will be set to muted upon joining.
+//	deaf    : If true, you will be set to deafened upon joining.
 func (s *Session) ChannelVoiceJoin(gID, cID string, mute, deaf bool) (voice *VoiceConnection, err error) {
 
 	s.log(LogInformational, "called")
@@ -761,10 +812,10 @@ func (s *Session) ChannelVoiceJoin(gID, cID string, mute, deaf bool) (voice *Voi
 //
 // This should only be used when the VoiceServerUpdate will be intercepted and used elsewhere.
 //
-//    gID     : Guild ID of the channel to join.
-//    cID     : Channel ID of the channel to join, leave empty to disconnect.
-//    mute    : If true, you will be set to muted upon joining.
-//    deaf    : If true, you will be set to deafened upon joining.
+//	gID     : Guild ID of the channel to join.
+//	cID     : Channel ID of the channel to join, leave empty to disconnect.
+//	mute    : If true, you will be set to muted upon joining.
+//	deaf    : If true, you will be set to deafened upon joining.
 func (s *Session) ChannelVoiceJoinManual(gID, cID string, mute, deaf bool) (err error) {
 
 	s.log(LogInformational, "called")
@@ -858,6 +909,15 @@ type identifyOp struct {
 func (s *Session) identify() error {
 	s.log(LogDebug, "called")
 
+	if s.Account == AccountUser {
+		snapshot := s.currentIdentitySnapshot()
+		s.Identify.Token = s.Token
+		s.Identify.Properties = snapshot.Properties
+		s.Identify.Capabilities = snapshot.Capabilities
+		s.Identify.ClientState = snapshot.ClientState
+		s.Identify.QoSToken = snapshot.QoSToken
+	}
+
 	// TODO: This is a temporary block of code to help
 	// maintain backwards compatibility
 	if s.Compress == false {
@@ -905,6 +965,16 @@ func (s *Session) reconnect() {
 		for {
 			s.log(LogInformational, "trying to reconnect to gateway")
 
+			if err = s.refreshIdentity(); err != nil {
+				s.log(LogError, "error refreshing client identity, %s", err)
+				<-time.After(wait * time.Second)
+				wait *= 2
+				if wait > 600 {
+					wait = 600
+				}
+				continue
+			}
+
 			err = s.Open()
 			if err == nil {
 				s.log(LogInformational, "successfully reconnected to gateway")
@@ -937,6 +1007,11 @@ func (s *Session) reconnect() {
 				return
 			}
 
+			if isFatalGatewayError(err) {
+				s.log(LogError, "non-reconnectable gateway failure: %s", err)
+				return
+			}
+
 			s.log(LogError, "error reconnecting to gateway, %s", err)
 
 			<-time.After(wait * time.Second)
@@ -951,6 +1026,12 @@ func (s *Session) reconnect() {
 // Close closes a websocket and stops all listening/heartbeat goroutines.
 // TODO: Add support for Voice WS/UDP
 func (s *Session) Close() error {
+	if s.Account == AccountUser {
+		// 1000/1001 invalidate a user gateway session and mark the user
+		// offline. Use a non-1000/1001 code so Discord keeps the session
+		// resumable for a short grace period.
+		return s.CloseWithCode(4000)
+	}
 	return s.CloseWithCode(websocket.CloseNormalClosure)
 }
 
