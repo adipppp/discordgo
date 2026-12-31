@@ -80,7 +80,7 @@ func newSession(token string, account AccountType, identity IdentityProvider) (s
 		s.Identify.Properties.Browser = "DiscordGo v" + VERSION
 		s.Identify.Intents = IntentsAllWithoutPrivileged
 	} else {
-		snapshot := identity.Snapshot()
+		snapshot := sanitizeIdentitySnapshot(identity.Snapshot())
 		s.UserAgent = snapshot.UserAgent
 		s.setIdentitySnapshot(snapshot)
 		s.qosInitializedAt = time.Now().UnixNano() / int64(time.Millisecond)

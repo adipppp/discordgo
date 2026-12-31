@@ -91,26 +91,6 @@ func (s *State) createMemberMap(guild *Guild) {
 	s.memberMap[guild.ID] = members
 }
 
-// applyUserReady hydrates deduped user members and caches user-only READY data.
-func (s *State) applyUserReady(r *Ready) {
-	if s == nil || r == nil {
-		return
-	}
-	s.Lock()
-	defer s.Unlock()
-	if err := hydrateDedupedMembers(r); err != nil {
-		return
-	}
-	for _, rel := range r.Relationships {
-		if rel != nil {
-			if s.relationshipMap == nil {
-				s.relationshipMap = map[string]*Relationship{}
-			}
-			s.relationshipMap[rel.ID] = rel
-		}
-	}
-}
-
 // applyReadySupplemental merges the late-arriving PRIORITIZED_READY_PAYLOAD data.
 func (s *State) applyReadySupplemental(r *ReadySupplemental) error {
 	if s == nil {
@@ -121,32 +101,22 @@ func (s *State) applyReadySupplemental(r *ReadySupplemental) error {
 	}
 	s.Lock()
 	defer s.Unlock()
-	if len(r.MergedMembers) > 0 {
-		var merged [][]*Member
-		if err := json.Unmarshal(r.MergedMembers, &merged); err == nil {
-			for i, row := range merged {
-				if i >= len(s.Guilds) {
-					break
-				}
-				g := s.Guilds[i]
-				if g == nil {
-					continue
-				}
-				raw, _ := json.Marshal(row)
-				g.MergedMembers = raw
-				s.mergeMergedMembers(g)
-				if g.Members != nil {
-					s.createMemberMap(g)
-				}
-			}
+	if len(r.MergedMembers) == 0 {
+		return nil
+	}
+	guildIDs := decodeSupplementalGuildIDs(r.Guilds)
+	applyMergedMembersToGuilds(s.Guilds, guildIDs, r.MergedMembers)
+	for _, g := range s.Guilds {
+		if g != nil && g.Members != nil {
+			s.createMemberMap(g)
 		}
 	}
 	return nil
 }
 
-func hydrateDedupedMembers(r *Ready) error {
+func hydrateDedupedMembers(r *Ready) {
 	if r == nil {
-		return nil
+		return
 	}
 	users := make(map[string]*User, len(r.Users))
 	for _, u := range r.Users {
@@ -176,17 +146,12 @@ func hydrateDedupedMembers(r *Ready) error {
 			}
 		}
 	}
-	return nil
 }
 
 // mergeMergedMembers merges deduped members supplied via merged_members into a
 // guild and links them by user ID.
-func (s *State) mergeMergedMembers(guild *Guild) {
-	if guild == nil || len(guild.MergedMembers) == 0 {
-		return
-	}
-	members := decodeMergedMembers(guild.MergedMembers)
-	if len(members) == 0 {
+func mergeMergedMembers(guild *Guild, members []*Member) {
+	if guild == nil || len(members) == 0 {
 		return
 	}
 	existing := make(map[string]*Member, len(guild.Members))
@@ -225,20 +190,64 @@ func (s *State) mergeMergedMembers(guild *Guild) {
 	}
 }
 
-func decodeMergedMembers(raw json.RawMessage) []*Member {
-	var flat []*Member
-	if err := json.Unmarshal(raw, &flat); err == nil {
-		return flat
+// applyMergedMembersToGuilds pairs merged member rows with guilds, matching by
+// guild ID when available and otherwise positionally.
+func applyMergedMembersToGuilds(guilds []*Guild, guildIDs []string, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
 	}
-	var nested [][]*Member
-	if err := json.Unmarshal(raw, &nested); err == nil {
-		out := make([]*Member, 0, len(nested))
-		for _, row := range nested {
-			out = append(out, row...)
+	byID := make(map[string]*Guild, len(guilds))
+	for _, g := range guilds {
+		if g != nil {
+			byID[g.ID] = g
 		}
-		return out
 	}
-	return nil
+	var rows [][]*Member
+	if err := json.Unmarshal(raw, &rows); err == nil && len(rows) > 0 {
+		for i, row := range rows {
+			var g *Guild
+			if i < len(guildIDs) && guildIDs[i] != "" {
+				g = byID[guildIDs[i]]
+			} else if i < len(guilds) {
+				g = guilds[i]
+			}
+			if g == nil {
+				continue
+			}
+			mergeMergedMembers(g, row)
+		}
+		return
+	}
+	// Flat member array fallback: attach members to their guilds by ID.
+	var flat []*Member
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return
+	}
+	for _, m := range flat {
+		if m == nil || m.GuildID == "" {
+			continue
+		}
+		if g := byID[m.GuildID]; g != nil {
+			mergeMergedMembers(g, []*Member{m})
+		}
+	}
+}
+
+func decodeSupplementalGuildIDs(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var guilds []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &guilds); err != nil {
+		return nil
+	}
+	ids := make([]string, len(guilds))
+	for i, g := range guilds {
+		ids[i] = g.ID
+	}
+	return ids
 }
 
 // GuildAdd adds a guild to the current world state, or
@@ -260,9 +269,6 @@ func (s *State) GuildAdd(guild *Guild) error {
 	for _, t := range guild.Threads {
 		s.channelMap[t.ID] = t
 	}
-
-	// Merge deduped members supplied via merged_members, linking user IDs.
-	s.mergeMergedMembers(guild)
 
 	// If this guild contains a new member slice, we must regenerate the member map so the pointers stay valid
 	if guild.Members != nil {
@@ -1080,10 +1086,18 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 
 	if se.Account == AccountUser {
 		// DEDUPE_USER_OBJECTS replaces embedded User objects with user_id and
-		// moves users into r.Users. Rehydrate members before exposing State.
-		if err := hydrateDedupedMembers(r); err != nil {
-			return err
+		// moves users into r.Users. Merge any merged_members then rehydrate
+		// members before exposing State.
+		if len(r.MergedMembers) > 0 {
+			ids := make([]string, len(r.Guilds))
+			for i, g := range r.Guilds {
+				if g != nil {
+					ids[i] = g.ID
+				}
+			}
+			applyMergedMembersToGuilds(r.Guilds, ids, r.MergedMembers)
 		}
+		hydrateDedupedMembers(r)
 		for _, rel := range r.Relationships {
 			if rel != nil {
 				if s.relationshipMap == nil {

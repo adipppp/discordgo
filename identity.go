@@ -34,8 +34,17 @@ var (
 	ErrUserUnauthorized        = errors.New("discordgo: user token was unauthorized or revoked")
 	ErrUserTransportMismatch   = errors.New("discordgo: user session transport must stay bound to its identity")
 	ErrUserHeaderOverride      = errors.New("discordgo: user session identity headers cannot be overridden")
-	ErrGatewayAuthFailed       = errors.New("discordgo: gateway authentication failed")
 )
+
+// userUnauthorizedError wraps a RESTError so callers can match both
+// ErrUserUnauthorized (via errors.Is) and *RESTError (via errors.As).
+type userUnauthorizedError struct {
+	*RESTError
+}
+
+func (e *userUnauthorizedError) Error() string        { return e.RESTError.Error() }
+func (e *userUnauthorizedError) Unwrap() error        { return e.RESTError }
+func (e *userUnauthorizedError) Is(target error) bool { return target == ErrUserUnauthorized }
 
 // IdentitySnapshot is one immutable, coherent client identity. All REST
 // headers, gateway upgrade headers, Identify properties, cookies and capability
@@ -183,6 +192,24 @@ func (s *Session) setIdentitySnapshot(snapshot IdentitySnapshot) {
 	s.identityMu.Unlock()
 }
 
+// sanitizeIdentitySnapshot strips identity headers that must be derived from
+// the session Token and Cookies so the snapshot cannot pin a stale credential.
+func sanitizeIdentitySnapshot(snapshot IdentitySnapshot) IdentitySnapshot {
+	if snapshot.RESTHeaders != nil {
+		h := snapshot.RESTHeaders.Clone()
+		h.Del("Authorization")
+		h.Del("Cookie")
+		snapshot.RESTHeaders = h
+	}
+	if snapshot.GatewayHeaders != nil {
+		h := snapshot.GatewayHeaders.Clone()
+		h.Del("Authorization")
+		h.Del("Cookie")
+		snapshot.GatewayHeaders = h
+	}
+	return snapshot
+}
+
 func (s *Session) refreshIdentity() error {
 	if s.Account != AccountUser || s.Identity == nil {
 		return nil
@@ -190,14 +217,86 @@ func (s *Session) refreshIdentity() error {
 	if err := s.Identity.Refresh(); err != nil {
 		return err
 	}
-	s.setIdentitySnapshot(s.Identity.Snapshot())
+	snapshot := sanitizeIdentitySnapshot(s.Identity.Snapshot())
+	s.setIdentitySnapshot(snapshot)
+	// Refresh must rebind transport and seeded cookies as well as headers.
+	applyIdentityTransport(s, snapshot)
 	return nil
 }
 
-func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
-	if s.Token != "" {
-		req.Header.Set("Authorization", s.Token)
+// getToken and setToken guard Session.Token/Identify.Token because READY can
+// rotate the token while REST requests and Identify read it concurrently.
+func (s *Session) getToken() string {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	return s.Token
+}
+
+func (s *Session) setToken(token string) {
+	s.tokenMu.Lock()
+	s.Token = token
+	s.Identify.Token = token
+	s.tokenMu.Unlock()
+}
+
+func (s *Session) snapshotIdentify() Identify {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	return s.Identify
+}
+
+// mergeIdentifyClientState combines the snapshot's client state with values
+// cached from READY, which carry the freshest versions and API code version.
+func mergeIdentifyClientState(snapshot, cached *IdentifyClientState) *IdentifyClientState {
+	if snapshot == nil && cached == nil {
+		return nil
 	}
+	out := &IdentifyClientState{}
+	if snapshot != nil {
+		*out = *snapshot
+		if snapshot.GuildVersions != nil {
+			out.GuildVersions = make(map[string]int, len(snapshot.GuildVersions))
+			for k, v := range snapshot.GuildVersions {
+				out.GuildVersions[k] = v
+			}
+		}
+	}
+	if cached != nil {
+		if cached.HighestLastMessageID != "" {
+			out.HighestLastMessageID = cached.HighestLastMessageID
+		}
+		if cached.ReadStateVersion != 0 {
+			out.ReadStateVersion = cached.ReadStateVersion
+		}
+		if cached.UserGuildSettingsVersion != 0 {
+			out.UserGuildSettingsVersion = cached.UserGuildSettingsVersion
+		}
+		if cached.UserSettingsVersion != 0 {
+			out.UserSettingsVersion = cached.UserSettingsVersion
+		}
+		if cached.PrivateChannelsVersion != "" {
+			out.PrivateChannelsVersion = cached.PrivateChannelsVersion
+		}
+		if cached.APICodeVersion != 0 {
+			out.APICodeVersion = cached.APICodeVersion
+		}
+		if cached.InitialGuildID != "" {
+			out.InitialGuildID = cached.InitialGuildID
+		}
+		if len(cached.GuildVersions) > 0 {
+			if out.GuildVersions == nil {
+				out.GuildVersions = make(map[string]int, len(cached.GuildVersions))
+			}
+			for k, v := range cached.GuildVersions {
+				out.GuildVersions[k] = v
+			}
+		}
+	}
+	return out
+}
+
+func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
+	token := s.getToken()
 	if s.Account == AccountUser {
 		snapshot := s.currentIdentitySnapshot()
 		for key, values := range snapshot.RESTHeaderMap() {
@@ -212,7 +311,14 @@ func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 				}
 			}
 		}
+		// Token is applied last so it always wins over snapshot headers.
+		if token != "" {
+			req.Header.Set("Authorization", token)
+		}
 		return
+	}
+	if token != "" {
+		req.Header.Set("Authorization", token)
 	}
 	req.Header.Set("User-Agent", s.UserAgent)
 }
@@ -228,6 +334,12 @@ func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
 			}
 			transport.Proxy = http.ProxyURL(snapshot.ProxyURL)
 			s.Client.Transport = transport
+		} else if s.identityTransportBound {
+			if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+				s.Client.Transport = defaultTransport.Clone()
+			} else {
+				s.Client.Transport = nil
+			}
 		}
 		if len(snapshot.Cookies) > 0 && s.Client.Jar == nil {
 			if jar, err := cookiejar.New(nil); err == nil {
@@ -246,9 +358,16 @@ func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
 			}
 		}
 	}
-	if snapshot.ProxyURL != nil && s.Dialer != nil {
-		dialer := *s.Dialer
-		dialer.Proxy = http.ProxyURL(snapshot.ProxyURL)
-		s.Dialer = &dialer
+	if s.Dialer != nil {
+		if snapshot.ProxyURL != nil {
+			dialer := *s.Dialer
+			dialer.Proxy = http.ProxyURL(snapshot.ProxyURL)
+			s.Dialer = &dialer
+		} else if s.identityTransportBound && s.Dialer.Proxy != nil {
+			dialer := *s.Dialer
+			dialer.Proxy = nil
+			s.Dialer = &dialer
+		}
 	}
+	s.identityTransportBound = snapshot.ProxyURL != nil
 }

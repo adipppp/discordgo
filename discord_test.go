@@ -1,11 +1,7 @@
 package discordgo
 
 import (
-	"encoding/json"
 	"fmt"
-	"io/ioutil"
-	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"sync/atomic"
@@ -19,15 +15,12 @@ var (
 	dg    *Session // Stores a global discordgo user session
 	dgBot *Session // Stores a global discordgo bot session
 
-	envOAuth2Token  = os.Getenv("DG_OAUTH2_TOKEN")        // Token to use when authenticating using OAuth2 token
-	envBotToken     = os.Getenv("DGB_TOKEN")              // Token to use when authenticating the bot account
-	envUserToken    = os.Getenv("DGB_USER_TOKEN")         // Raw user-account token
-	envUserIdentity = os.Getenv("DGB_USER_IDENTITY_FILE") // JSON IdentitySnapshot fixture for the user account
-	envBotTokenAlt  = os.Getenv("DGB_BOT_TOKEN")          // Alternate bot token env spelling
-	envGuild        = os.Getenv("DG_GUILD")               // Guild ID to use for tests
-	envChannel      = os.Getenv("DG_CHANNEL")             // Channel ID to use for tests
-	envVoiceChannel = os.Getenv("DG_VOICE_CHANNEL")       // Channel ID to use for tests
-	envAdmin        = os.Getenv("DG_ADMIN")               // User ID of admin user to use for tests
+	envOAuth2Token  = os.Getenv("DG_OAUTH2_TOKEN")  // Token to use when authenticating using OAuth2 token
+	envBotToken     = os.Getenv("DGB_TOKEN")        // Token to use when authenticating the bot account
+	envGuild        = os.Getenv("DG_GUILD")         // Guild ID to use for tests
+	envChannel      = os.Getenv("DG_CHANNEL")       // Channel ID to use for tests
+	envVoiceChannel = os.Getenv("DG_VOICE_CHANNEL") // Channel ID to use for tests
+	envAdmin        = os.Getenv("DG_ADMIN")         // User ID of admin user to use for tests
 )
 
 func TestMain(m *testing.M) {
@@ -73,80 +66,6 @@ func TestNewToken(t *testing.T) {
 	if d.Token == "" {
 		t.Fatal("New(envToken), d.Token is empty, should be a valid Token.")
 	}
-}
-
-// identityFixture is the JSON-friendly on-disk form of an IdentitySnapshot.
-type identityFixture struct {
-	UserAgent       string                 `json:"user_agent"`
-	SuperProperties map[string]interface{} `json:"super_properties"`
-	RESTHeaders     map[string][]string    `json:"rest_headers"`
-	GatewayHeaders  map[string][]string    `json:"gateway_headers"`
-	Cookies         []struct {
-		Name   string `json:"name"`
-		Value  string `json:"value"`
-		Path   string `json:"path"`
-		Domain string `json:"domain"`
-	} `json:"cookies"`
-	Properties   IdentifyProperties   `json:"properties"`
-	Capabilities uint64               `json:"capabilities"`
-	ClientState  *IdentifyClientState `json:"client_state"`
-	QoSToken     string               `json:"qos_token"`
-	QoSReasons   []string             `json:"qos_reasons"`
-	ProxyURL     string               `json:"proxy_url"`
-}
-
-func (f identityFixture) snapshot() (IdentitySnapshot, error) {
-	snapshot := IdentitySnapshot{
-		UserAgent:       f.UserAgent,
-		SuperProperties: f.SuperProperties,
-		RESTHeaders:     http.Header(f.RESTHeaders),
-		GatewayHeaders:  http.Header(f.GatewayHeaders),
-		Properties:      f.Properties,
-		Capabilities:    f.Capabilities,
-		ClientState:     f.ClientState,
-		QoSToken:        f.QoSToken,
-		QoSReasons:      f.QoSReasons,
-	}
-	for _, c := range f.Cookies {
-		snapshot.Cookies = append(snapshot.Cookies, &http.Cookie{
-			Name:   c.Name,
-			Value:  c.Value,
-			Path:   c.Path,
-			Domain: c.Domain,
-		})
-	}
-	if f.ProxyURL != "" {
-		u, err := url.Parse(f.ProxyURL)
-		if err != nil {
-			return IdentitySnapshot{}, err
-		}
-		snapshot.ProxyURL = u
-	}
-	return snapshot, nil
-}
-
-func maybeNewUser(t *testing.T) *Session {
-	t.Helper()
-	if envUserToken == "" || envUserIdentity == "" {
-		t.Skip("DGB_USER_TOKEN / DGB_USER_IDENTITY_FILE not set")
-	}
-	raw, err := ioutil.ReadFile(envUserIdentity)
-	if err != nil {
-		t.Fatalf("reading DGB_USER_IDENTITY_FILE: %v", err)
-	}
-	var fixture identityFixture
-	if err := json.Unmarshal(raw, &fixture); err != nil {
-		t.Fatalf("parsing identity fixture: %v", err)
-	}
-	snapshot, err := fixture.snapshot()
-	if err != nil {
-		t.Fatalf("building identity snapshot: %v", err)
-	}
-	s, err := NewUser(envUserToken, StaticIdentity{Identity: snapshot})
-	if err != nil {
-		t.Fatalf("NewUser returned error: %v", err)
-	}
-	return s
 }
 
 func TestOpenClose(t *testing.T) {

@@ -153,7 +153,7 @@ func (s *Session) Open() error {
 		// Send Op 6 Resume Packet
 		p := resumePacket{}
 		p.Op = 6
-		p.Data.Token = s.Token
+		p.Data.Token = s.getToken()
 		p.Data.SessionID = s.sessionID
 		p.Data.Sequence = sequence
 
@@ -325,7 +325,10 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 		s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
 		s.wsMutex.Lock()
 		s.LastHeartbeatSent = time.Now().UTC()
-		if s.Account == AccountUser {
+		// Op 1 is the protocol heartbeat whose Op 11 ack drives the liveness
+		// check below; it must be sent for all accounts.
+		err = wsConn.WriteJSON(heartbeatOp{1, sequence})
+		if err == nil && s.Account == AccountUser {
 			snapshot := s.currentIdentitySnapshot()
 			reasons := snapshot.QoSReasons
 			if len(reasons) == 0 {
@@ -353,8 +356,6 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 				})
 				lastTimeSpent = time.Now()
 			}
-		} else {
-			err = wsConn.WriteJSON(heartbeatOp{1, sequence})
 		}
 		s.wsMutex.Unlock()
 		if err != nil || time.Now().UTC().Sub(last) > (heartbeatIntervalMsec*FailedHeartbeatAcks) {
@@ -909,12 +910,13 @@ type identifyOp struct {
 func (s *Session) identify() error {
 	s.log(LogDebug, "called")
 
+	token := s.getToken()
 	if s.Account == AccountUser {
 		snapshot := s.currentIdentitySnapshot()
-		s.Identify.Token = s.Token
 		s.Identify.Properties = snapshot.Properties
 		s.Identify.Capabilities = snapshot.Capabilities
-		s.Identify.ClientState = snapshot.ClientState
+		// Preserve READY-cached client state on reconnects.
+		s.Identify.ClientState = mergeIdentifyClientState(snapshot.ClientState, s.Identify.ClientState)
 		s.Identify.QoSToken = snapshot.QoSToken
 	}
 
@@ -926,9 +928,14 @@ func (s *Session) identify() error {
 
 	// TODO: This is a temporary block of code to help
 	// maintain backwards compatibility
-	if s.Token != "" && s.Identify.Token == "" {
-		s.Identify.Token = s.Token
+	s.tokenMu.Lock()
+	if token != "" && s.Identify.Token == "" {
+		s.Identify.Token = token
 	}
+	if s.Account == AccountUser && token != "" {
+		s.Identify.Token = token
+	}
+	s.tokenMu.Unlock()
 
 	// TODO: Below block should be refactored so ShardID and ShardCount
 	// can be deprecated and their usage moved to the Session.Identify
@@ -943,7 +950,8 @@ func (s *Session) identify() error {
 	}
 
 	// Send Identify packet to Discord
-	op := identifyOp{2, s.Identify}
+	ident := s.snapshotIdentify()
+	op := identifyOp{2, ident}
 	s.log(LogDebug, "Identify Packet: \n%#v", op)
 	s.wsMutex.Lock()
 	err := s.wsConn.WriteJSON(op)

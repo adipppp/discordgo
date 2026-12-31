@@ -40,6 +40,11 @@ type Session struct {
 	Identity   IdentityProvider
 	identityMu sync.RWMutex
 	identity   IdentitySnapshot
+	tokenMu    sync.RWMutex
+
+	// identityTransportBound records whether the session applied an
+	// identity-bound proxy transport, so a refresh can clear it.
+	identityTransportBound bool
 
 	MFA bool
 
@@ -843,10 +848,6 @@ type Guild struct {
 	// This field is only present in GUILD_CREATE events and websocket
 	// update events, and thus is only present in state-cached guilds.
 	Members []*Member `json:"members"`
-
-	// Present when DEDUPE_USER_OBJECTS is enabled: array[array[member]] in the
-	// same order as guilds. Members reference user_id instead of embedding User.
-	MergedMembers json.RawMessage `json:"merged_members,omitempty"`
 
 	// A list of partial presence objects for members in the guild.
 	// This field is only present in GUILD_CREATE events and websocket

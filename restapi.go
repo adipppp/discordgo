@@ -320,12 +320,11 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 	case http.StatusUnauthorized:
 		if s.Account == AccountUser {
 			s.log(LogInformational, ErrUserUnauthorized.Error())
-			err = newRestError(req, resp, response)
+			err = &userUnauthorizedError{newRestError(req, resp, response)}
 			return
 		}
-		if strings.Index(s.Token, "Bot ") != 0 {
+		if strings.Index(s.getToken(), "Bot ") != 0 {
 			s.log(LogInformational, ErrUnauthorized.Error())
-			err = ErrUnauthorized
 		}
 		err = newRestError(req, resp, response)
 		return

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io/ioutil"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -411,5 +413,219 @@ func TestIdentityTransportBinding(t *testing.T) {
 	cloned.Cookies[0].Value = "mutated"
 	if snapshot.Cookies[0].Value != "abc" {
 		t.Error("snapshot clone must not alias cookies")
+	}
+}
+
+func TestIdentitySnapshotSanitizesProtectedHeaders(t *testing.T) {
+	snapshot := testIdentity()
+	snapshot.RESTHeaders.Set("Authorization", "stale-token")
+	snapshot.RESTHeaders.Set("Cookie", "session=stale")
+	snapshot.GatewayHeaders.Set("Authorization", "stale-token")
+	snapshot.GatewayHeaders.Set("Cookie", "session=stale")
+
+	s, err := NewUser("fresh-token", StaticIdentity{Identity: snapshot})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	var captured *http.Request
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil); err != nil {
+		t.Fatalf("Request returned error: %v", err)
+	}
+	if got := captured.Header.Get("Authorization"); got != "fresh-token" {
+		t.Errorf("Authorization = %q, want fresh-token", got)
+	}
+	cookie, err := captured.Cookie("session")
+	if err != nil || cookie.Value != "abc" {
+		t.Errorf("expected snapshot cookie abc, got %v, %v", cookie, err)
+	}
+	stored := s.currentIdentitySnapshot()
+	if stored.RESTHeaders.Get("Authorization") != "" || stored.RESTHeaders.Get("Cookie") != "" {
+		t.Errorf("stored REST headers not sanitized: %v", stored.RESTHeaders)
+	}
+	if stored.GatewayHeaders.Get("Authorization") != "" || stored.GatewayHeaders.Get("Cookie") != "" {
+		t.Errorf("stored gateway headers not sanitized: %v", stored.GatewayHeaders)
+	}
+	if got := s.Identify.Token; got != "fresh-token" {
+		t.Errorf("Identify.Token = %q, want fresh-token", got)
+	}
+}
+
+func TestUserUnauthorizedError(t *testing.T) {
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Status:     "401 Unauthorized",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(strings.NewReader(`{"code":0,"message":"401: Unauthorized"}`)),
+			Request:    req,
+		}, nil
+	})
+	_, err = s.Request("GET", "https://discord.com/api/v9/test", nil)
+	if !errors.Is(err, ErrUserUnauthorized) {
+		t.Fatalf("expected errors.Is ErrUserUnauthorized, got %v", err)
+	}
+	var restErr *RESTError
+	if !errors.As(err, &restErr) {
+		t.Fatalf("expected errors.As *RESTError, got %T", err)
+	}
+}
+
+func TestRefreshIdentityRebindsTransportAndCookies(t *testing.T) {
+	proxy, err := url.Parse("http://127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := testIdentity()
+	rotated := testIdentity()
+	rotated.Cookies = []*http.Cookie{{Name: "session", Value: "rotated", Path: "/", Domain: "discord.com"}}
+	rotated.ProxyURL = proxy
+	rotated.SuperProperties = map[string]interface{}{"os": "Mac OS X", "browser": "Chrome", "rotated": true}
+
+	provider := NewDynamicIdentity(initial, func() (IdentitySnapshot, error) { return rotated, nil })
+	s, err := NewUser("raw-token", provider)
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	if s.Client.Transport != nil {
+		t.Fatal("did not expect an identity-bound transport before refresh")
+	}
+	if err := s.refreshIdentity(); err != nil {
+		t.Fatalf("refreshIdentity returned error: %v", err)
+	}
+	if s.Client.Transport == nil {
+		t.Fatal("expected transport to be rebound after refresh")
+	}
+	if s.Dialer == nil || s.Dialer.Proxy == nil {
+		t.Fatal("expected dialer proxy to be rebound after refresh")
+	}
+	u, _ := url.Parse(EndpointDiscord)
+	foundRotated := false
+	for _, c := range s.Client.Jar.Cookies(u) {
+		if c.Name == "session" && c.Value == "rotated" {
+			foundRotated = true
+		}
+	}
+	if !foundRotated {
+		t.Errorf("expected rotated cookie in jar, got %v", s.Client.Jar.Cookies(u))
+	}
+	if got := s.currentIdentitySnapshot().SuperProperties["rotated"]; got != true {
+		t.Errorf("expected refreshed snapshot, got %v", got)
+	}
+}
+
+func TestUserHeartbeatSendsProtocolAndQoS(t *testing.T) {
+	received := make(chan []byte, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Upgrade(w, r, nil, 1024, 1024)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			received <- msg
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dialing test gateway: %v", err)
+	}
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	listening := make(chan interface{})
+	go s.heartbeat(conn, listening, 1000)
+
+	ops := map[int]bool{}
+	timeout := time.After(2 * time.Second)
+	for len(ops) < 2 {
+		select {
+		case msg := <-received:
+			var payload struct {
+				Op int `json:"op"`
+			}
+			if err := json.Unmarshal(msg, &payload); err != nil {
+				t.Fatalf("decoding heartbeat: %v", err)
+			}
+			ops[payload.Op] = true
+		case <-timeout:
+			t.Fatalf("timed out waiting for heartbeats, got ops %v", ops)
+		}
+	}
+	close(listening)
+	_ = conn.Close()
+
+	if !ops[1] {
+		t.Error("expected protocol heartbeat Op 1 alongside QoS heartbeat")
+	}
+	if !ops[40] {
+		t.Error("expected QoS heartbeat Op 40 for user session")
+	}
+}
+
+func TestReadyMergedMembers(t *testing.T) {
+	u3 := &User{ID: "u3", Username: "carol"}
+	guild := &Guild{ID: "g2"}
+	ready := &Ready{
+		Users:         []*User{u3},
+		Guilds:        []*Guild{guild},
+		MergedMembers: json.RawMessage(`[[{"guild_id":"g2","user_id":"u3"}]]`),
+	}
+	state := NewState()
+	se := &Session{Account: AccountUser, StateEnabled: true, State: state}
+	if err := state.onReady(se, ready); err != nil {
+		t.Fatalf("state.onReady returned error: %v", err)
+	}
+	if len(guild.Members) != 1 {
+		t.Fatalf("expected merged member added, got %d", len(guild.Members))
+	}
+	member, err := state.Member("g2", "u3")
+	if err != nil {
+		t.Fatalf("state.Member returned error: %v", err)
+	}
+	if member.User != u3 {
+		t.Errorf("expected merged member hydrated to u3, got %v", member.User)
+	}
+}
+
+func TestCacheClientStateMerge(t *testing.T) {
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.cacheClientStateFromReady(&Ready{APICodeVersion: 9})
+	if s.Identify.ClientState == nil || s.Identify.ClientState.APICodeVersion != 9 {
+		t.Fatalf("expected cached APICodeVersion 9, got %+v", s.Identify.ClientState)
+	}
+	merged := mergeIdentifyClientState(testIdentity().ClientState, s.Identify.ClientState)
+	if merged == nil {
+		t.Fatal("expected merged client state")
+	}
+	if merged.APICodeVersion != 9 {
+		t.Errorf("merged APICodeVersion = %d, want 9", merged.APICodeVersion)
+	}
+	if merged.ReadStateVersion != 7 {
+		t.Errorf("merged ReadStateVersion = %d, want 7", merged.ReadStateVersion)
 	}
 }

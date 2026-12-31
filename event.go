@@ -226,8 +226,6 @@ func (s *Session) onInterface(i interface{}) {
 			setGuildIds(g)
 		}
 		s.onReady(t)
-	case *ReadySupplemental:
-		s.onReadySupplemental(t)
 	case *GuildCreate:
 		setGuildIds(t.Guild)
 	case *GuildUpdate:
@@ -253,22 +251,10 @@ func (s *Session) onReady(r *Ready) {
 	s.resumeGatewayURL = r.ResumeGatewayURL
 
 	if r.AuthToken != "" && s.Account == AccountUser {
-		s.Lock()
-		s.Token = r.AuthToken
-		s.Identify.Token = r.AuthToken
-		s.Unlock()
+		s.setToken(r.AuthToken)
 	}
 	if s.Account == AccountUser {
 		s.cacheClientStateFromReady(r)
-		if s.State != nil {
-			s.State.applyUserReady(r)
-		}
-	}
-}
-
-func (s *Session) onReadySupplemental(r *ReadySupplemental) {
-	if s.Account == AccountUser && s.State != nil {
-		_ = s.State.applyReadySupplemental(r)
 	}
 }
 
