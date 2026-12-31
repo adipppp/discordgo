@@ -90,8 +90,7 @@ func newSession(token string, account AccountType, identity IdentityProvider) (s
 		applyIdentityTransport(s, snapshot)
 	}
 
-	s.Identify.Token = token
-	s.Token = token
+	s.setToken(token)
 
 	return
 }

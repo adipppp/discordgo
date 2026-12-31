@@ -260,12 +260,14 @@ func (s *Session) onReady(r *Ready) {
 
 // cacheClientStateFromReady updates the cached client-state sent on user
 // Identify from the READY payload.
+// All reads and writes of Session.Identify are guarded by tokenMu, including
+// cacheClientStateFromReady and identify.
 func (s *Session) cacheClientStateFromReady(r *Ready) {
 	if r == nil {
 		return
 	}
-	s.Lock()
-	defer s.Unlock()
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
 	if s.Identify.ClientState == nil {
 		s.Identify.ClientState = &IdentifyClientState{}
 	}

@@ -27,7 +27,7 @@ func (s *Session) UserRelationship(userID string, options ...RequestOption) (*Re
 		return nil, ErrUserEndpointUnsupported
 	}
 	endpoint := EndpointUserRelationship(userID)
-	body, err := s.RequestWithBucketID("GET", endpoint, nil, EndpointUserRelationships, options...)
+	body, err := s.RequestWithBucketID("GET", endpoint, nil, endpoint, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +44,7 @@ func (s *Session) UserGuildSettings(guildID string, options ...RequestOption) (j
 		return nil, ErrUserEndpointUnsupported
 	}
 	endpoint := EndpointUserGuildSettings(guildID)
-	body, err := s.RequestWithBucketID("GET", endpoint, nil, EndpointUserSettings, options...)
+	body, err := s.RequestWithBucketID("GET", endpoint, nil, endpoint, options...)
 	if err != nil {
 		return nil, err
 	}

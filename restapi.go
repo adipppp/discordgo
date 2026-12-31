@@ -107,7 +107,7 @@ func newRequestConfig(s *Session, req *http.Request) *RequestConfig {
 	return &RequestConfig{
 		ShouldRetryOnRateLimit: s.ShouldRetryOnRateLimit,
 		MaxRestRetries:         s.MaxRestRetries,
-		Client:                 s.Client,
+		Client:                 s.httpClient(),
 		Request:                req,
 	}
 }
@@ -223,12 +223,14 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		}
 	}
 
+	client := s.httpClient()
 	cfg := newRequestConfig(s, req)
+	cfg.Client = client
 	for _, opt := range options {
 		opt(cfg)
 	}
 	if s.Account == AccountUser {
-		if cfg.Client != s.Client {
+		if cfg.Client != client {
 			bucket.Release(nil)
 			return nil, ErrUserTransportMismatch
 		}

@@ -190,7 +190,7 @@ func TestUserProtectedHeaderOverride(t *testing.T) {
 		}, nil
 	})
 
-	for _, key := range []string{"Authorization", "User-Agent", "X-Super-Properties", "Cookie"} {
+	for _, key := range []string{"Authorization", "User-Agent", "X-Super-Properties", "Cookie", "Origin", "Referer"} {
 		_, err := s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader(key, "evil"))
 		if !errors.Is(err, ErrUserHeaderOverride) {
 			t.Errorf("WithHeader(%q) should be rejected, got %v", key, err)
@@ -342,6 +342,27 @@ func TestReadyDedupeAndSupplemental(t *testing.T) {
 	if state.relationshipMap["u1"] == nil {
 		t.Error("relationship map not populated")
 	}
+	if rel, err := state.Relationship("u1"); err != nil || rel.Type != 1 {
+		t.Errorf("Relationship(u1) = %+v, %v", rel, err)
+	}
+	if err := state.OnInterface(se, &RelationshipUpdate{Relationship: &Relationship{ID: "u1", Type: 2}}); err != nil {
+		t.Fatalf("RelationshipUpdate returned error: %v", err)
+	}
+	if rel, _ := state.Relationship("u1"); rel == nil || rel.Type != 2 {
+		t.Errorf("expected updated relationship type 2, got %+v", rel)
+	}
+	if err := state.OnInterface(se, &RelationshipRemove{Relationship: &Relationship{ID: "u1"}}); err != nil {
+		t.Fatalf("RelationshipRemove returned error: %v", err)
+	}
+	if _, err := state.Relationship("u1"); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("expected ErrStateNotFound after remove, got %v", err)
+	}
+	if err := state.OnInterface(se, &RelationshipAdd{Relationship: &Relationship{ID: "u5", Type: 3}}); err != nil {
+		t.Fatalf("RelationshipAdd returned error: %v", err)
+	}
+	if rel, _ := state.Relationship("u5"); rel == nil || rel.Type != 3 {
+		t.Errorf("expected added relationship type 3, got %+v", rel)
+	}
 
 	// Degenerate deduped member must not panic.
 	bare := &Member{UserID: "u9"}
@@ -491,7 +512,7 @@ func TestRefreshIdentityRebindsTransportAndCookies(t *testing.T) {
 	}
 	initial := testIdentity()
 	rotated := testIdentity()
-	rotated.Cookies = []*http.Cookie{{Name: "session", Value: "rotated", Path: "/", Domain: "discord.com"}}
+	rotated.Cookies = []*http.Cookie{{Name: "session2", Value: "rotated", Path: "/", Domain: "discord.com"}}
 	rotated.ProxyURL = proxy
 	rotated.SuperProperties = map[string]interface{}{"os": "Mac OS X", "browser": "Chrome", "rotated": true}
 
@@ -513,14 +534,18 @@ func TestRefreshIdentityRebindsTransportAndCookies(t *testing.T) {
 		t.Fatal("expected dialer proxy to be rebound after refresh")
 	}
 	u, _ := url.Parse(EndpointDiscord)
+	jarCookies := s.Client.Jar.Cookies(u)
 	foundRotated := false
-	for _, c := range s.Client.Jar.Cookies(u) {
-		if c.Name == "session" && c.Value == "rotated" {
+	for _, c := range jarCookies {
+		if c.Name == "session2" && c.Value == "rotated" {
 			foundRotated = true
+		}
+		if c.Name == "session" {
+			t.Errorf("stale cookie survived refresh: %v", c)
 		}
 	}
 	if !foundRotated {
-		t.Errorf("expected rotated cookie in jar, got %v", s.Client.Jar.Cookies(u))
+		t.Errorf("expected rotated cookie in jar, got %v", jarCookies)
 	}
 	if got := s.currentIdentitySnapshot().SuperProperties["rotated"]; got != true {
 		t.Errorf("expected refreshed snapshot, got %v", got)

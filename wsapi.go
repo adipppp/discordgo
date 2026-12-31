@@ -93,7 +93,7 @@ func (s *Session) Open() error {
 		}
 	}
 	header.Add("accept-encoding", "zlib")
-	s.wsConn, _, err = s.Dialer.Dial(gateway, header)
+	s.wsConn, _, err = s.wsDialer().Dial(gateway, header)
 	if err != nil {
 		s.log(LogError, "error connecting to gateway %s, %s", s.gateway, err)
 		s.gateway = "" // clear cached gateway
@@ -910,9 +910,18 @@ type identifyOp struct {
 func (s *Session) identify() error {
 	s.log(LogDebug, "called")
 
+	if s.ShardCount > 1 && s.ShardID >= s.ShardCount {
+		return ErrWSShardBounds
+	}
+
 	token := s.getToken()
+	var snapshot IdentitySnapshot
 	if s.Account == AccountUser {
-		snapshot := s.currentIdentitySnapshot()
+		snapshot = s.currentIdentitySnapshot()
+	}
+
+	s.tokenMu.Lock()
+	if s.Account == AccountUser {
 		s.Identify.Properties = snapshot.Properties
 		s.Identify.Capabilities = snapshot.Capabilities
 		// Preserve READY-cached client state on reconnects.
@@ -928,29 +937,23 @@ func (s *Session) identify() error {
 
 	// TODO: This is a temporary block of code to help
 	// maintain backwards compatibility
-	s.tokenMu.Lock()
 	if token != "" && s.Identify.Token == "" {
 		s.Identify.Token = token
 	}
 	if s.Account == AccountUser && token != "" {
 		s.Identify.Token = token
 	}
-	s.tokenMu.Unlock()
 
 	// TODO: Below block should be refactored so ShardID and ShardCount
 	// can be deprecated and their usage moved to the Session.Identify
 	// struct
 	if s.ShardCount > 1 {
-
-		if s.ShardID >= s.ShardCount {
-			return ErrWSShardBounds
-		}
-
 		s.Identify.Shard = &[2]int{s.ShardID, s.ShardCount}
 	}
+	ident := s.Identify
+	s.tokenMu.Unlock()
 
 	// Send Identify packet to Discord
-	ident := s.snapshotIdentify()
 	op := identifyOp{2, ident}
 	s.log(LogDebug, "Identify Packet: \n%#v", op)
 	s.wsMutex.Lock()

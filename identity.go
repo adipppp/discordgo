@@ -8,6 +8,8 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"sync"
+
+	"github.com/gorilla/websocket"
 )
 
 // AccountType distinguishes bot API sessions from user-account sessions.
@@ -25,6 +27,8 @@ var userProtectedHeaders = []string{
 	"User-Agent",
 	"X-Super-Properties",
 	"Cookie",
+	"Origin",
+	"Referer",
 }
 
 var (
@@ -239,10 +243,16 @@ func (s *Session) setToken(token string) {
 	s.tokenMu.Unlock()
 }
 
-func (s *Session) snapshotIdentify() Identify {
-	s.tokenMu.RLock()
-	defer s.tokenMu.RUnlock()
-	return s.Identify
+func (s *Session) httpClient() *http.Client {
+	s.transportMu.RLock()
+	defer s.transportMu.RUnlock()
+	return s.Client
+}
+
+func (s *Session) wsDialer() *websocket.Dialer {
+	s.transportMu.RLock()
+	defer s.transportMu.RUnlock()
+	return s.Dialer
 }
 
 // mergeIdentifyClientState combines the snapshot's client state with values
@@ -304,7 +314,8 @@ func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 		}
 		// When a cookie jar is attached it sends the seeded snapshot cookies
 		// automatically; adding them here too would duplicate Cookie values.
-		if s.Client == nil || s.Client.Jar == nil {
+		client := s.httpClient()
+		if client == nil || client.Jar == nil {
 			for _, cookie := range snapshot.Cookies {
 				if cookie != nil {
 					req.AddCookie(cookie)
@@ -324,50 +335,86 @@ func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 }
 
 func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+
+	wasBound := s.identityTransportBound
+
 	if s.Client != nil {
+		client := s.Client
+		changed := false
+
 		if snapshot.ProxyURL != nil {
+			if !wasBound {
+				s.identityBaseTransport = client.Transport
+			}
 			var transport *http.Transport
-			if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+			if base, ok := s.identityBaseTransport.(*http.Transport); ok {
+				transport = base.Clone()
+			} else if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
 				transport = defaultTransport.Clone()
 			} else {
 				transport = &http.Transport{}
 			}
 			transport.Proxy = http.ProxyURL(snapshot.ProxyURL)
-			s.Client.Transport = transport
-		} else if s.identityTransportBound {
-			if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
-				s.Client.Transport = defaultTransport.Clone()
-			} else {
-				s.Client.Transport = nil
-			}
+			next := *client
+			next.Transport = transport
+			client = &next
+			changed = true
+		} else if wasBound {
+			next := *client
+			next.Transport = s.identityBaseTransport
+			client = &next
+			changed = true
 		}
-		if len(snapshot.Cookies) > 0 && s.Client.Jar == nil {
+
+		// Replace the jar with a fresh one seeded only from this snapshot so
+		// rotated or dropped cookies do not linger.
+		if len(snapshot.Cookies) > 0 {
+			if !s.identityJarBound {
+				s.identityBaseJar = client.Jar
+			}
 			if jar, err := cookiejar.New(nil); err == nil {
-				s.Client.Jar = jar
-			}
-		}
-		if s.Client.Jar != nil {
-			if u, err := url.Parse(EndpointDiscord); err == nil {
-				cookies := make([]*http.Cookie, 0, len(snapshot.Cookies))
-				for _, c := range snapshot.Cookies {
-					if c != nil {
-						cookies = append(cookies, c)
+				if u, err := url.Parse(EndpointDiscord); err == nil {
+					cookies := make([]*http.Cookie, 0, len(snapshot.Cookies))
+					for _, c := range snapshot.Cookies {
+						if c != nil {
+							cookies = append(cookies, c)
+						}
 					}
+					jar.SetCookies(u, cookies)
 				}
-				s.Client.Jar.SetCookies(u, cookies)
+				next := *client
+				next.Jar = jar
+				client = &next
+				changed = true
+				s.identityJarBound = true
 			}
+		} else if s.identityJarBound {
+			next := *client
+			next.Jar = s.identityBaseJar
+			client = &next
+			changed = true
+			s.identityJarBound = false
+		}
+
+		if changed {
+			s.Client = client
 		}
 	}
+
 	if s.Dialer != nil {
 		if snapshot.ProxyURL != nil {
+			if !wasBound {
+				s.identityBaseDialer = s.Dialer
+			}
 			dialer := *s.Dialer
 			dialer.Proxy = http.ProxyURL(snapshot.ProxyURL)
 			s.Dialer = &dialer
-		} else if s.identityTransportBound && s.Dialer.Proxy != nil {
-			dialer := *s.Dialer
-			dialer.Proxy = nil
-			s.Dialer = &dialer
+		} else if wasBound {
+			s.Dialer = s.identityBaseDialer
 		}
 	}
+
 	s.identityTransportBound = snapshot.ProxyURL != nil
 }

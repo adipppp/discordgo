@@ -39,10 +39,7 @@ type State struct {
 	Ready
 
 	// User-account state additions.
-	relationshipMap          map[string]*Relationship
-	readStateVersion         int
-	userGuildSettingsVersion int
-	userSettingsVersion      int
+	relationshipMap map[string]*Relationship
 
 	// MaxMessageCount represents how many messages per channel the state will store.
 	MaxMessageCount    int
@@ -80,6 +77,7 @@ func NewState() *State {
 		guildMap:           make(map[string]*Guild),
 		channelMap:         make(map[string]*Channel),
 		memberMap:          make(map[string]map[string]*Member),
+		relationshipMap:    make(map[string]*Relationship),
 	}
 }
 
@@ -1142,6 +1140,56 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 	return nil
 }
 
+// Relationship returns the cached relationship for id (the other user's ID).
+func (s *State) Relationship(id string) (*Relationship, error) {
+	if s == nil {
+		return nil, ErrNilState
+	}
+	s.RLock()
+	defer s.RUnlock()
+	rel, ok := s.relationshipMap[id]
+	if !ok || rel == nil {
+		return nil, ErrStateNotFound
+	}
+	return rel, nil
+}
+
+func (s *State) relationshipAdd(t *RelationshipAdd) error {
+	if t == nil || t.Relationship == nil {
+		return nil
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.relationshipMap == nil {
+		s.relationshipMap = make(map[string]*Relationship)
+	}
+	s.relationshipMap[t.ID] = t.Relationship
+	return nil
+}
+
+func (s *State) relationshipUpdate(t *RelationshipUpdate) error {
+	if t == nil || t.Relationship == nil {
+		return nil
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.relationshipMap == nil {
+		s.relationshipMap = make(map[string]*Relationship)
+	}
+	s.relationshipMap[t.ID] = t.Relationship
+	return nil
+}
+
+func (s *State) relationshipRemove(t *RelationshipRemove) error {
+	if t == nil || t.Relationship == nil {
+		return nil
+	}
+	s.Lock()
+	defer s.Unlock()
+	delete(s.relationshipMap, t.ID)
+	return nil
+}
+
 // OnInterface handles all events related to states.
 func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 	if s == nil {
@@ -1155,6 +1203,17 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 
 	if supplemental, ok := i.(*ReadySupplemental); ok {
 		return s.applyReadySupplemental(supplemental)
+	}
+
+	// Relationships are user-session data and are tracked independently of
+	// StateEnabled.
+	switch t := i.(type) {
+	case *RelationshipAdd:
+		return s.relationshipAdd(t)
+	case *RelationshipUpdate:
+		return s.relationshipUpdate(t)
+	case *RelationshipRemove:
+		return s.relationshipRemove(t)
 	}
 
 	if !se.StateEnabled {

@@ -45,6 +45,11 @@ type Session struct {
 	// identityTransportBound records whether the session applied an
 	// identity-bound proxy transport, so a refresh can clear it.
 	identityTransportBound bool
+	transportMu            sync.RWMutex
+	identityBaseTransport  http.RoundTripper
+	identityBaseJar        http.CookieJar
+	identityBaseDialer     *websocket.Dialer
+	identityJarBound       bool
 
 	MFA bool
 
