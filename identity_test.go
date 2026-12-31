@@ -125,6 +125,9 @@ func TestRESTIdentityHeadersAndCookies(t *testing.T) {
 	if err != nil || cookie.Value != "abc" {
 		t.Errorf("expected session cookie abc, got %v, %v", cookie, err)
 	}
+	if got := strings.Join(captured.Header.Values("Cookie"), "; "); strings.Count(got, "session=abc") != 1 {
+		t.Errorf("expected session cookie sent exactly once, got Cookie=%q", got)
+	}
 
 	gatewayHeaders := snapshot.GatewayHeaderMap()
 	if got := gatewayHeaders.Get("User-Agent"); got != snapshot.UserAgent {
@@ -138,6 +141,65 @@ func TestRESTIdentityHeadersAndCookies(t *testing.T) {
 	}
 	if snapshot.SuperPropertiesHeader() == "" {
 		t.Error("expected non-empty super properties header")
+	}
+}
+
+func TestIdentityNilHeaders(t *testing.T) {
+	snapshot := IdentitySnapshot{UserAgent: "nil-header-ua"}
+	if got := snapshot.RESTHeaderMap().Get("User-Agent"); got != "nil-header-ua" {
+		t.Errorf("RESTHeaderMap User-Agent = %q", got)
+	}
+	if got := snapshot.GatewayHeaderMap().Get("User-Agent"); got != "nil-header-ua" {
+		t.Errorf("GatewayHeaderMap User-Agent = %q", got)
+	}
+
+	s, err := NewUser("raw-token", StaticIdentity{Identity: snapshot})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil); err != nil {
+		t.Fatalf("Request with nil snapshot headers returned error: %v", err)
+	}
+}
+
+func TestUserProtectedHeaderOverride(t *testing.T) {
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	var captured *http.Request
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+
+	for _, key := range []string{"Authorization", "User-Agent", "X-Super-Properties", "Cookie"} {
+		_, err := s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader(key, "evil"))
+		if !errors.Is(err, ErrUserHeaderOverride) {
+			t.Errorf("WithHeader(%q) should be rejected, got %v", key, err)
+		}
+	}
+
+	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader("X-Custom", "ok")); err != nil {
+		t.Fatalf("non-protected header override should be allowed, got %v", err)
+	}
+	if captured == nil || captured.Header.Get("X-Custom") != "ok" {
+		t.Errorf("expected X-Custom header passed through, got %v", captured)
 	}
 }
 

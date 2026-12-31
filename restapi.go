@@ -213,13 +213,31 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 
 	s.applyAuthorizationAndIdentity(req)
 
+	// Identity-bound user sessions must not allow per-request header options to
+	// rewrite the headers that describe the client identity.
+	var identityHeaders map[string]string
+	if s.Account == AccountUser {
+		identityHeaders = make(map[string]string, len(userProtectedHeaders))
+		for _, key := range userProtectedHeaders {
+			identityHeaders[key] = req.Header.Get(key)
+		}
+	}
+
 	cfg := newRequestConfig(s, req)
 	for _, opt := range options {
 		opt(cfg)
 	}
-	if s.Account == AccountUser && cfg.Client != s.Client {
-		bucket.Release(nil)
-		return nil, ErrUserTransportMismatch
+	if s.Account == AccountUser {
+		if cfg.Client != s.Client {
+			bucket.Release(nil)
+			return nil, ErrUserTransportMismatch
+		}
+		for key, want := range identityHeaders {
+			if cfg.Request.Header.Get(key) != want {
+				bucket.Release(nil)
+				return nil, ErrUserHeaderOverride
+			}
+		}
 	}
 	req = cfg.Request
 

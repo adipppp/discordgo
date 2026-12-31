@@ -8,8 +8,6 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"sync"
-
-	"github.com/gorilla/websocket"
 )
 
 // AccountType distinguishes bot API sessions from user-account sessions.
@@ -20,12 +18,22 @@ const (
 	AccountUser
 )
 
+// userProtectedHeaders are the REST headers that describe the user client
+// identity and cannot be overridden per request.
+var userProtectedHeaders = []string{
+	"Authorization",
+	"User-Agent",
+	"X-Super-Properties",
+	"Cookie",
+}
+
 var (
 	ErrIdentityRequired        = errors.New("discordgo: user session requires a client identity provider")
 	ErrUserTokenPrefixed       = errors.New("discordgo: NewUser expects a raw user token without Bot/Bearer prefix")
 	ErrUserEndpointUnsupported = errors.New("discordgo: endpoint is not available to user accounts")
 	ErrUserUnauthorized        = errors.New("discordgo: user token was unauthorized or revoked")
 	ErrUserTransportMismatch   = errors.New("discordgo: user session transport must stay bound to its identity")
+	ErrUserHeaderOverride      = errors.New("discordgo: user session identity headers cannot be overridden")
 	ErrGatewayAuthFailed       = errors.New("discordgo: gateway authentication failed")
 )
 
@@ -95,6 +103,9 @@ func (s IdentitySnapshot) SuperPropertiesHeader() string {
 // by applyAuthorizationAndIdentity because they are not sent on the gateway.
 func (s IdentitySnapshot) RESTHeaderMap() http.Header {
 	h := s.RESTHeaders.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
 	h.Set("User-Agent", s.UserAgent)
 	if sp := s.SuperPropertiesHeader(); sp != "" {
 		h.Set("X-Super-Properties", sp)
@@ -106,6 +117,9 @@ func (s IdentitySnapshot) RESTHeaderMap() http.Header {
 // It deliberately does not add login cookies.
 func (s IdentitySnapshot) GatewayHeaderMap() http.Header {
 	h := s.GatewayHeaders.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
 	h.Set("User-Agent", s.UserAgent)
 	return h
 }
@@ -189,9 +203,13 @@ func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 		for key, values := range snapshot.RESTHeaderMap() {
 			req.Header[key] = values
 		}
-		for _, cookie := range snapshot.Cookies {
-			if cookie != nil {
-				req.AddCookie(cookie)
+		// When a cookie jar is attached it sends the seeded snapshot cookies
+		// automatically; adding them here too would duplicate Cookie values.
+		if s.Client == nil || s.Client.Jar == nil {
+			for _, cookie := range snapshot.Cookies {
+				if cookie != nil {
+					req.AddCookie(cookie)
+				}
 			}
 		}
 		return
@@ -202,7 +220,14 @@ func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
 	if s.Client != nil {
 		if snapshot.ProxyURL != nil {
-			s.Client.Transport = &http.Transport{Proxy: http.ProxyURL(snapshot.ProxyURL)}
+			var transport *http.Transport
+			if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+				transport = defaultTransport.Clone()
+			} else {
+				transport = &http.Transport{}
+			}
+			transport.Proxy = http.ProxyURL(snapshot.ProxyURL)
+			s.Client.Transport = transport
 		}
 		if len(snapshot.Cookies) > 0 && s.Client.Jar == nil {
 			if jar, err := cookiejar.New(nil); err == nil {
@@ -222,6 +247,8 @@ func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) {
 		}
 	}
 	if snapshot.ProxyURL != nil && s.Dialer != nil {
-		s.Dialer = &websocket.Dialer{Proxy: http.ProxyURL(snapshot.ProxyURL)}
+		dialer := *s.Dialer
+		dialer.Proxy = http.ProxyURL(snapshot.ProxyURL)
+		s.Dialer = &dialer
 	}
 }
