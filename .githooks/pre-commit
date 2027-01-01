@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+if [ "$branch" = "master" ]; then
+  echo "error: direct commits to 'master' are blocked." >&2
+  echo "Create a feature branch first: git checkout -b <type>/<short-name>" >&2
+  exit 1
+fi

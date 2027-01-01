@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+remote_name="${1:-origin}"
+
+while read -r local_ref local_oid remote_ref remote_oid || [ -n "${remote_ref:-}" ]; do
+  [ -z "${remote_ref:-}" ] && continue
+  if [ "$remote_ref" = "refs/heads/master" ]; then
+    echo "error: direct pushes to 'master' on '$remote_name' are blocked." >&2
+    echo "Push a feature branch and merge via pull request instead." >&2
+    exit 1
+  fi
+done
