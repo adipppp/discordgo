@@ -34,10 +34,13 @@ func New(token string) (s *Session, err error) {
 // NewUser creates a raw user-account session. identity must describe the
 // exact client that minted the token; it cannot be inferred from the token.
 func NewUser(token string, identity IdentityProvider) (s *Session, err error) {
+	if token == "" {
+		return nil, ErrUserTokenRequired
+	}
 	if strings.HasPrefix(token, "Bot ") || strings.HasPrefix(token, "Bearer ") {
 		return nil, ErrUserTokenPrefixed
 	}
-	if identity == nil {
+	if isNilIdentity(identity) {
 		return nil, ErrIdentityRequired
 	}
 	s, err = newSession(token, AccountUser, identity)
@@ -84,6 +87,7 @@ func newSession(token string, account AccountType, identity IdentityProvider) (s
 		s.UserAgent = snapshot.UserAgent
 		s.setIdentitySnapshot(snapshot)
 		s.qosInitializedAt = time.Now().UnixNano() / int64(time.Millisecond)
+		s.lastTimeSpentSent = s.qosInitializedAt
 		// Per-session HTTP/WebSocket transports must stay identity-bound.
 		// The caller must supply a proxy/cookie-jar-bearing Client/Dialer;
 		// later per-request WithClient/WithHeader overrides are rejected.

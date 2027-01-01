@@ -49,6 +49,9 @@ func isFatalGatewayError(err error) bool {
 }
 
 func (s *Session) wrapGatewayReadError(err error) error {
+	if s.Account != AccountUser {
+		return err
+	}
 	if closeErr := parseGatewayClose(err); closeErr != nil {
 		s.recordGatewayClose(closeErr)
 		if isNonReconnectableGatewayClose(closeErr.Code) {
@@ -59,8 +62,15 @@ func (s *Session) wrapGatewayReadError(err error) error {
 }
 
 func (s *Session) recordGatewayClose(closeErr *GatewayCloseError) {
+	copy := *closeErr
 	s.gatewayCloseMu.Lock()
-	s.lastGatewayClose = closeErr
+	s.lastGatewayClose = &copy
+	s.gatewayCloseMu.Unlock()
+}
+
+func (s *Session) clearGatewayClose() {
+	s.gatewayCloseMu.Lock()
+	s.lastGatewayClose = nil
 	s.gatewayCloseMu.Unlock()
 }
 

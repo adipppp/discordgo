@@ -76,6 +76,7 @@ type Ready struct {
 // ReadySupplemental is sent after READY when PRIORITIZED_READY_PAYLOAD is enabled.
 type ReadySupplemental struct {
 	Guilds              json.RawMessage `json:"guilds,omitempty"`
+	Users               []*User         `json:"users,omitempty"`
 	MergedMembers       json.RawMessage `json:"merged_members,omitempty"`
 	MergedPresences     json.RawMessage `json:"merged_presences,omitempty"`
 	LazyPrivateChannels json.RawMessage `json:"lazy_private_channels,omitempty"`

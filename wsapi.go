@@ -48,6 +48,10 @@ type resumePacket struct {
 // Open creates a websocket connection to Discord.
 // See: https://discord.com/developers/docs/topics/gateway#connecting
 func (s *Session) Open() error {
+	return s.open(false)
+}
+
+func (s *Session) open(refresh bool) error {
 	s.log(LogInformational, "called")
 
 	var err error
@@ -60,6 +64,15 @@ func (s *Session) Open() error {
 	// If the websock is already open, bail out here.
 	if s.wsConn != nil {
 		return ErrWSAlreadyOpen
+	}
+
+	// Refresh the user identity only once we know no live gateway connection
+	// exists, so a losing concurrent reconnect cannot publish a different
+	// identity generation under the active connection.
+	if refresh {
+		if err = s.refreshIdentity(); err != nil {
+			return fmt.Errorf("error refreshing client identity, %s", err)
+		}
 	}
 
 	sequence := atomic.LoadInt64(s.sequence)
@@ -86,14 +99,20 @@ func (s *Session) Open() error {
 	// Connect to the Gateway
 	s.log(LogInformational, "connecting to gateway %s", gateway)
 	header := http.Header{}
+	var dialer *websocket.Dialer
+	var openSnapshot IdentitySnapshot
 	if s.Account == AccountUser {
-		snapshot := s.currentIdentitySnapshot()
+		snapshot, d := s.identityAndDialer()
+		openSnapshot = snapshot
+		dialer = d
 		for key, values := range snapshot.GatewayHeaderMap() {
 			header[key] = values
 		}
+	} else {
+		dialer = s.wsDialer()
 	}
 	header.Add("accept-encoding", "zlib")
-	s.wsConn, _, err = s.wsDialer().Dial(gateway, header)
+	s.wsConn, _, err = dialer.Dial(gateway, header)
 	if err != nil {
 		s.log(LogError, "error connecting to gateway %s, %s", s.gateway, err)
 		s.gateway = "" // clear cached gateway
@@ -119,7 +138,7 @@ func (s *Session) Open() error {
 	// When processed by onEvent the heartbeat goroutine will be started.
 	mt, m, err := s.wsConn.ReadMessage()
 	if err != nil {
-		return err
+		return s.wrapGatewayReadError(err)
 	}
 	e, err := s.onEvent(mt, m)
 	if err != nil {
@@ -142,7 +161,7 @@ func (s *Session) Open() error {
 	if s.sessionID == "" && sequence == 0 {
 
 		// Send Op 2 Identity Packet
-		err = s.identify()
+		err = s.identify(openSnapshot)
 		if err != nil {
 			err = fmt.Errorf("error sending identify packet to gateway, %s, %s", s.gateway, err)
 			return err
@@ -193,9 +212,9 @@ func (s *Session) Open() error {
 	}
 	if e.Type != `READY` && e.Type != `RESUMED` {
 		// This is not fatal, but it does not follow their API documentation.
-		s.log(LogWarning, "Expected READY/RESUMED, instead got:\n%#v\n", e)
+		s.log(LogWarning, "Expected READY/RESUMED, instead got: Op %d, Seq %d, Type %s, Data: %s", e.Operation, e.Sequence, e.Type, s.redactGatewayPayload(e.RawData))
 	}
-	s.log(LogInformational, "First Packet:\n%#v\n", e)
+	s.log(LogInformational, "First Packet: Op %d, Seq %d, Type %s, Data: %s", e.Operation, e.Sequence, e.Type, s.redactGatewayPayload(e.RawData))
 
 	s.log(LogInformational, "We are now connected to Discord, emitting connect event")
 	s.handleEvent(connectEventType, &Connect{})
@@ -211,6 +230,9 @@ func (s *Session) Open() error {
 	// mutex lock and needs to exist before calling heartbeat and listen
 	// go rountines.
 	s.listening = make(chan interface{})
+
+	// A successful connection starts a fresh close state.
+	s.clearGatewayClose()
 
 	// Start sending heartbeats and reading messages from Discord.
 	go s.heartbeat(s.wsConn, s.listening, h.HeartbeatInterval)
@@ -232,7 +254,14 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 
 		if err != nil {
 
-			if s.Account == AccountUser {
+			// Detect if we have been closed manually. If a Close() has already
+			// happened, the websocket we are listening on will be different to
+			// the current session.
+			s.RLock()
+			sameConnection := s.wsConn == wsConn
+			s.RUnlock()
+
+			if s.Account == AccountUser && sameConnection {
 				if closeErr := parseGatewayClose(err); closeErr != nil {
 					s.recordGatewayClose(closeErr)
 					if isNonReconnectableGatewayClose(closeErr.Code) {
@@ -242,13 +271,6 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 					}
 				}
 			}
-
-			// Detect if we have been closed manually. If a Close() has already
-			// happened, the websocket we are listening on will be different to
-			// the current session.
-			s.RLock()
-			sameConnection := s.wsConn == wsConn
-			s.RUnlock()
 
 			if sameConnection {
 
@@ -312,10 +334,6 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 	var err error
 	ticker := time.NewTicker(heartbeatIntervalMsec * time.Millisecond)
 	defer ticker.Stop()
-	var lastTimeSpent time.Time
-	if s.Account == AccountUser {
-		lastTimeSpent = time.Now()
-	}
 
 	for {
 		s.RLock()
@@ -345,16 +363,28 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 					},
 				},
 			})
-			if err == nil && time.Since(lastTimeSpent) >= 30*time.Minute {
-				err = wsConn.WriteJSON(updateTimeSpentOp{
-					Op: 41,
-					Data: updateTimeSpentData{
-						InitializationTimestamp: s.qosInitializedAt,
-						SessionID:               snapshot.Properties.ClientHeartbeatSessionID,
-						ClientLaunchID:          snapshot.Properties.ClientLaunchID,
-					},
-				})
-				lastTimeSpent = time.Now()
+			if err == nil && s.Account == AccountUser {
+				now := time.Now()
+				nowMS := now.UnixNano() / int64(time.Millisecond)
+				if s.qosInitializedAt == 0 {
+					s.qosInitializedAt = nowMS
+				}
+				if s.lastTimeSpentSent == 0 {
+					s.lastTimeSpentSent = s.qosInitializedAt
+				}
+				if nowMS-s.lastTimeSpentSent >= 30*time.Minute.Milliseconds() {
+					err = wsConn.WriteJSON(updateTimeSpentOp{
+						Op: 41,
+						Data: updateTimeSpentData{
+							InitializationTimestamp: s.qosInitializedAt,
+							SessionID:               snapshot.Properties.ClientHeartbeatSessionID,
+							ClientLaunchID:          snapshot.Properties.ClientLaunchID,
+						},
+					})
+					if err == nil {
+						s.lastTimeSpentSent = nowMS
+					}
+				}
 			}
 		}
 		s.wsMutex.Unlock()
@@ -363,6 +393,17 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 				s.log(LogError, "error sending heartbeat to gateway %s, %s", s.gateway, err)
 			} else {
 				s.log(LogError, "haven't gotten a heartbeat ACK in %v, triggering a reconnection", time.Now().UTC().Sub(last))
+			}
+			if s.Account == AccountUser {
+				select {
+				case <-listening:
+					return
+				default:
+				}
+				if closeErr := s.LastGatewayClose(); closeErr != nil && isNonReconnectableGatewayClose(closeErr.Code) {
+					s.log(LogError, "non-reconnectable gateway close, stopping heartbeat")
+					return
+				}
 			}
 			s.Close()
 			s.reconnect()
@@ -648,7 +689,7 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 		return e, err
 	}
 
-	s.log(LogDebug, "Op: %d, Seq: %d, Type: %s, Data: %s\n\n", e.Operation, e.Sequence, e.Type, string(e.RawData))
+	s.log(LogDebug, "Op: %d, Seq: %d, Type: %s, Data: %s\n\n", e.Operation, e.Sequence, e.Type, s.redactGatewayPayload(e.RawData))
 
 	// Ping request.
 	// Must respond with a heartbeat packet within 5 seconds
@@ -714,7 +755,7 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	if e.Operation != 0 {
 		// But we probably should be doing something with them.
 		// TEMP
-		s.log(LogWarning, "unknown Op: %d, Seq: %d, Type: %s, Data: %s, message: %s", e.Operation, e.Sequence, e.Type, string(e.RawData), string(message))
+		s.log(LogWarning, "unknown Op: %d, Seq: %d, Type: %s, Data: %s, message: %s", e.Operation, e.Sequence, e.Type, s.redactGatewayPayload(e.RawData), s.redactGatewayPayload(message))
 		return e, nil
 	}
 
@@ -739,10 +780,13 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 		// Either way, READY events must fire, even with errors.
 		s.handleEvent(e.Type, e.Struct)
 	} else {
-		s.log(LogWarning, "unknown event: Op: %d, Seq: %d, Type: %s, Data: %s", e.Operation, e.Sequence, e.Type, string(e.RawData))
+		s.log(LogWarning, "unknown event: Op: %d, Seq: %d, Type: %s, Data: %s", e.Operation, e.Sequence, e.Type, s.redactGatewayPayload(e.RawData))
 	}
 
 	// For legacy reasons, we send the raw event also, this could be useful for handling unknown events.
+	if s.Account == AccountUser && e.Type == "READY" && len(e.RawData) > 0 {
+		e.RawData = json.RawMessage(s.redactGatewayPayload(e.RawData))
+	}
 	s.handleEvent(eventEventType, e)
 
 	return e, nil
@@ -906,26 +950,47 @@ type identifyOp struct {
 	Data Identify `json:"d"`
 }
 
-// identify sends the identify packet to the gateway
-func (s *Session) identify() error {
+// identify sends the identify packet to the gateway. The caller supplies the
+// identity snapshot captured for this connection's upgrade headers so the
+// handshake and Identify describe the same client generation.
+func (s *Session) identify(snapshot IdentitySnapshot) error {
 	s.log(LogDebug, "called")
 
 	if s.ShardCount > 1 && s.ShardID >= s.ShardCount {
 		return ErrWSShardBounds
 	}
 
-	token := s.getToken()
-	var snapshot IdentitySnapshot
-	if s.Account == AccountUser {
-		snapshot = s.currentIdentitySnapshot()
-	}
-
 	s.tokenMu.Lock()
+	token := s.Token
+	ident := s.prepareIdentifyLocked(token, snapshot)
+	s.tokenMu.Unlock()
+
+	// Send Identify packet to Discord
+	op := identifyOp{2, ident}
+	logOp := op
+	if s.Account == AccountUser {
+		if logOp.Data.Token != "" {
+			logOp.Data.Token = "[redacted]"
+		}
+		if logOp.Data.QoSToken != "" {
+			logOp.Data.QoSToken = "[redacted]"
+		}
+	}
+	s.log(LogDebug, "Identify Packet: \n%#v", logOp)
+	s.wsMutex.Lock()
+	err := s.wsConn.WriteJSON(op)
+	s.wsMutex.Unlock()
+
+	return err
+}
+
+// prepareIdentifyLocked applies snapshot-derived identity fields and returns a
+// copy of Identify that is safe to marshal outside tokenMu. Caller must hold
+// tokenMu. It never writes the merged client state back into the READY cache.
+func (s *Session) prepareIdentifyLocked(token string, snapshot IdentitySnapshot) Identify {
 	if s.Account == AccountUser {
 		s.Identify.Properties = snapshot.Properties
 		s.Identify.Capabilities = snapshot.Capabilities
-		// Preserve READY-cached client state on reconnects.
-		s.Identify.ClientState = mergeIdentifyClientState(snapshot.ClientState, s.Identify.ClientState)
 		s.Identify.QoSToken = snapshot.QoSToken
 	}
 
@@ -950,21 +1015,19 @@ func (s *Session) identify() error {
 	if s.ShardCount > 1 {
 		s.Identify.Shard = &[2]int{s.ShardID, s.ShardCount}
 	}
+
 	ident := s.Identify
+	if s.Account == AccountUser {
+		// Merge the fresh snapshot with the READY-cached state for the outgoing
+		// packet only; keep Identify.ClientState as the pure cache so a cleaner
+		// snapshot on refresh is not masked by stale cached values.
+		ident.ClientState = mergeIdentifyClientState(snapshot.ClientState, s.Identify.ClientState)
+	}
 	// Copy pointer fields so cacheClientStateFromReady cannot mutate the
 	// packet while WriteJSON marshals it outside the lock.
 	ident.ClientState = cloneIdentifyClientState(ident.ClientState)
 	ident.Shard = copyShard(ident.Shard)
-	s.tokenMu.Unlock()
-
-	// Send Identify packet to Discord
-	op := identifyOp{2, ident}
-	s.log(LogDebug, "Identify Packet: \n%#v", op)
-	s.wsMutex.Lock()
-	err := s.wsConn.WriteJSON(op)
-	s.wsMutex.Unlock()
-
-	return err
+	return ident
 }
 
 func (s *Session) reconnect() {
@@ -980,17 +1043,7 @@ func (s *Session) reconnect() {
 		for {
 			s.log(LogInformational, "trying to reconnect to gateway")
 
-			if err = s.refreshIdentity(); err != nil {
-				s.log(LogError, "error refreshing client identity, %s", err)
-				<-time.After(wait * time.Second)
-				wait *= 2
-				if wait > 600 {
-					wait = 600
-				}
-				continue
-			}
-
-			err = s.Open()
+			err = s.open(true)
 			if err == nil {
 				s.log(LogInformational, "successfully reconnected to gateway")
 
@@ -1022,7 +1075,7 @@ func (s *Session) reconnect() {
 				return
 			}
 
-			if isFatalGatewayError(err) {
+			if s.Account == AccountUser && (isFatalGatewayError(err) || errors.Is(err, ErrUserUnauthorized)) {
 				s.log(LogError, "non-reconnectable gateway failure: %s", err)
 				return
 			}

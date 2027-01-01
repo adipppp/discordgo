@@ -84,7 +84,12 @@ func NewState() *State {
 func (s *State) createMemberMap(guild *Guild) {
 	members := make(map[string]*Member)
 	for _, m := range guild.Members {
-		members[m.userID()] = m
+		if m == nil {
+			continue
+		}
+		if uid := m.userID(); uid != "" {
+			members[uid] = m
+		}
 	}
 	s.memberMap[guild.ID] = members
 }
@@ -99,11 +104,30 @@ func (s *State) applyReadySupplemental(r *ReadySupplemental) error {
 	}
 	s.Lock()
 	defer s.Unlock()
-	if len(r.MergedMembers) == 0 {
-		return nil
+	// Merge supplemental users into state users so they remain available for
+	// later hydration and callers inspecting State.Users.
+	for _, u := range r.Users {
+		if u == nil {
+			continue
+		}
+		replaced := false
+		for i, existing := range s.Users {
+			if existing != nil && existing.ID == u.ID {
+				s.Users[i] = u
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.Users = append(s.Users, u)
+		}
 	}
-	guildIDs := decodeSupplementalGuildIDs(r.Guilds)
-	applyMergedMembersToGuilds(s.Guilds, guildIDs, r.MergedMembers)
+	hydrateMembersFromUsers(s.Guilds, s.Users)
+	if len(r.MergedMembers) > 0 {
+		guildIDs := decodeSupplementalGuildIDs(r.Guilds)
+		applyMergedMembersToGuilds(s.Guilds, guildIDs, r.MergedMembers)
+		hydrateMembersFromUsers(s.Guilds, s.Users)
+	}
 	for _, g := range s.Guilds {
 		if g != nil && g.Members != nil {
 			s.createMemberMap(g)
@@ -116,13 +140,17 @@ func hydrateDedupedMembers(r *Ready) {
 	if r == nil {
 		return
 	}
-	users := make(map[string]*User, len(r.Users))
-	for _, u := range r.Users {
+	hydrateMembersFromUsers(r.Guilds, r.Users)
+}
+
+func hydrateMembersFromUsers(guilds []*Guild, users []*User) {
+	userByID := make(map[string]*User, len(users))
+	for _, u := range users {
 		if u != nil {
-			users[u.ID] = u
+			userByID[u.ID] = u
 		}
 	}
-	for _, g := range r.Guilds {
+	for _, g := range guilds {
 		if g == nil {
 			continue
 		}
@@ -134,21 +162,34 @@ func hydrateDedupedMembers(r *Ready) {
 				if m.UserID == "" {
 					m.UserID = m.User.ID
 				}
+				if m.UserID != "" {
+					if u, ok := userByID[m.UserID]; ok {
+						m.User = u
+					}
+				}
 				continue
 			}
 			if m.UserID == "" {
 				continue
 			}
-			if u, ok := users[m.UserID]; ok {
+			if u, ok := userByID[m.UserID]; ok {
 				m.User = u
 			}
 		}
 	}
 }
 
+// mergedMemberPresence distinguishes omitted boolean fields in partial
+// merged_members rows from explicit false values.
+type mergedMemberPresence struct {
+	Deaf    *bool `json:"deaf"`
+	Mute    *bool `json:"mute"`
+	Pending *bool `json:"pending"`
+}
+
 // mergeMergedMembers merges deduped members supplied via merged_members into a
 // guild and links them by user ID.
-func mergeMergedMembers(guild *Guild, members []*Member) {
+func mergeMergedMembers(guild *Guild, members []*Member, presences []mergedMemberPresence) {
 	if guild == nil || len(members) == 0 {
 		return
 	}
@@ -162,9 +203,13 @@ func mergeMergedMembers(guild *Guild, members []*Member) {
 		}
 		existing[m.userID()] = m
 	}
-	for _, m := range members {
+	for i, m := range members {
 		if m == nil {
 			continue
+		}
+		var pres mergedMemberPresence
+		if i < len(presences) {
+			pres = presences[i]
 		}
 		if m.GuildID == "" {
 			m.GuildID = guild.ID
@@ -208,9 +253,15 @@ func mergeMergedMembers(guild *Guild, members []*Member) {
 			if m.CommunicationDisabledUntil != nil {
 				ex.CommunicationDisabledUntil = m.CommunicationDisabledUntil
 			}
-			ex.Deaf = m.Deaf
-			ex.Mute = m.Mute
-			ex.Pending = m.Pending
+			if pres.Deaf != nil {
+				ex.Deaf = *pres.Deaf
+			}
+			if pres.Mute != nil {
+				ex.Mute = *pres.Mute
+			}
+			if pres.Pending != nil {
+				ex.Pending = *pres.Pending
+			}
 			continue
 		}
 		existing[uid] = m
@@ -232,6 +283,8 @@ func applyMergedMembersToGuilds(guilds []*Guild, guildIDs []string, raw json.Raw
 	}
 	var rows [][]*Member
 	if err := json.Unmarshal(raw, &rows); err == nil && len(rows) > 0 {
+		var presenceRows [][]mergedMemberPresence
+		_ = json.Unmarshal(raw, &presenceRows)
 		for i, row := range rows {
 			var g *Guild
 			if i < len(guildIDs) && guildIDs[i] != "" {
@@ -240,9 +293,24 @@ func applyMergedMembersToGuilds(guilds []*Guild, guildIDs []string, raw json.Raw
 				g = guilds[i]
 			}
 			if g == nil {
+				// Fall back to a guild_id carried on a member row before dropping.
+				for _, m := range row {
+					if m != nil && m.GuildID != "" {
+						if found := byID[m.GuildID]; found != nil {
+							g = found
+							break
+						}
+					}
+				}
+			}
+			if g == nil {
 				continue
 			}
-			mergeMergedMembers(g, row)
+			var presences []mergedMemberPresence
+			if i < len(presenceRows) {
+				presences = presenceRows[i]
+			}
+			mergeMergedMembers(g, row, presences)
 		}
 		return
 	}
@@ -251,12 +319,18 @@ func applyMergedMembersToGuilds(guilds []*Guild, guildIDs []string, raw json.Raw
 	if err := json.Unmarshal(raw, &flat); err != nil {
 		return
 	}
-	for _, m := range flat {
+	var flatPresences []mergedMemberPresence
+	_ = json.Unmarshal(raw, &flatPresences)
+	for i, m := range flat {
 		if m == nil || m.GuildID == "" {
 			continue
 		}
 		if g := byID[m.GuildID]; g != nil {
-			mergeMergedMembers(g, []*Member{m})
+			var presences []mergedMemberPresence
+			if i < len(flatPresences) {
+				presences = flatPresences[i : i+1]
+			}
+			mergeMergedMembers(g, []*Member{m}, presences)
 		}
 	}
 }
@@ -284,17 +358,27 @@ func (s *State) GuildAdd(guild *Guild) error {
 	if s == nil {
 		return ErrNilState
 	}
+	if guild == nil {
+		return ErrStateNotFound
+	}
+	sanitizeGuildSlices(guild)
 
 	s.Lock()
 	defer s.Unlock()
 
 	// Update the channels to point to the right guild, adding them to the channelMap as we go
 	for _, c := range guild.Channels {
+		if c == nil {
+			continue
+		}
 		s.channelMap[c.ID] = c
 	}
 
 	// Add all the threads to the state in case of thread sync list.
 	for _, t := range guild.Threads {
+		if t == nil {
+			continue
+		}
 		s.channelMap[t.ID] = t
 	}
 
@@ -348,6 +432,9 @@ func (s *State) GuildRemove(guild *Guild) error {
 	if s == nil {
 		return ErrNilState
 	}
+	if guild == nil {
+		return ErrStateNotFound
+	}
 
 	_, err := s.Guild(guild.ID)
 	if err != nil {
@@ -390,13 +477,20 @@ func (s *State) Guild(guildID string) (*Guild, error) {
 }
 
 func (s *State) presenceAdd(guildID string, presence *Presence) error {
+	if presence == nil {
+		return nil
+	}
+	uid := presence.userID()
+	if uid == "" {
+		return nil
+	}
 	guild, ok := s.guildMap[guildID]
 	if !ok {
 		return ErrStateNotFound
 	}
 
 	for i, p := range guild.Presences {
-		if p.User.ID == presence.User.ID {
+		if p != nil && p.userID() == uid {
 			//guild.Presences[i] = presence
 
 			//Update status
@@ -413,31 +507,42 @@ func (s *State) presenceAdd(guildID string, presence *Presence) error {
 			if presence.ClientStatus.Web != "" {
 				guild.Presences[i].ClientStatus.Web = presence.ClientStatus.Web
 			}
+			if guild.Presences[i].UserID == "" {
+				guild.Presences[i].UserID = uid
+			}
 
 			//Update the optionally sent user information
-			//ID Is a mandatory field so you should not need to check if it is empty
-			guild.Presences[i].User.ID = presence.User.ID
-
-			if presence.User.Avatar != "" {
-				guild.Presences[i].User.Avatar = presence.User.Avatar
-			}
-			if presence.User.Discriminator != "" {
-				guild.Presences[i].User.Discriminator = presence.User.Discriminator
-			}
-			if presence.User.Email != "" {
-				guild.Presences[i].User.Email = presence.User.Email
-			}
-			if presence.User.Token != "" {
-				guild.Presences[i].User.Token = presence.User.Token
-			}
-			if presence.User.Username != "" {
-				guild.Presences[i].User.Username = presence.User.Username
+			if presence.User != nil {
+				if guild.Presences[i].User == nil {
+					u := *presence.User
+					guild.Presences[i].User = &u
+				} else {
+					guild.Presences[i].User.ID = presence.User.ID
+					if presence.User.Avatar != "" {
+						guild.Presences[i].User.Avatar = presence.User.Avatar
+					}
+					if presence.User.Discriminator != "" {
+						guild.Presences[i].User.Discriminator = presence.User.Discriminator
+					}
+					if presence.User.Email != "" {
+						guild.Presences[i].User.Email = presence.User.Email
+					}
+					if presence.User.Token != "" {
+						guild.Presences[i].User.Token = presence.User.Token
+					}
+					if presence.User.Username != "" {
+						guild.Presences[i].User.Username = presence.User.Username
+					}
+				}
 			}
 
 			return nil
 		}
 	}
 
+	if presence.UserID == "" && presence.User != nil {
+		presence.UserID = presence.User.ID
+	}
 	guild.Presences = append(guild.Presences, presence)
 	return nil
 }
@@ -460,6 +565,13 @@ func (s *State) PresenceRemove(guildID string, presence *Presence) error {
 	if s == nil {
 		return ErrNilState
 	}
+	if presence == nil {
+		return ErrStateNotFound
+	}
+	uid := presence.userID()
+	if uid == "" {
+		return ErrStateNotFound
+	}
 
 	guild, err := s.Guild(guildID)
 	if err != nil {
@@ -470,7 +582,7 @@ func (s *State) PresenceRemove(guildID string, presence *Presence) error {
 	defer s.Unlock()
 
 	for i, p := range guild.Presences {
-		if p.User.ID == presence.User.ID {
+		if p != nil && p.userID() == uid {
 			guild.Presences = append(guild.Presences[:i], guild.Presences[i+1:]...)
 			return nil
 		}
@@ -484,6 +596,9 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 	if s == nil {
 		return nil, ErrNilState
 	}
+	if userID == "" {
+		return nil, ErrStateNotFound
+	}
 
 	guild, err := s.Guild(guildID)
 	if err != nil {
@@ -491,7 +606,7 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 	}
 
 	for _, p := range guild.Presences {
-		if p.User.ID == userID {
+		if p != nil && p.userID() == userID {
 			return p, nil
 		}
 	}
@@ -502,6 +617,14 @@ func (s *State) Presence(guildID, userID string) (*Presence, error) {
 // TODO: Consider moving Guild state update methods onto *Guild.
 
 func (s *State) memberAdd(member *Member) error {
+	if member == nil {
+		return nil
+	}
+	uid := member.userID()
+	if uid == "" {
+		return ErrStateNotFound
+	}
+
 	guild, ok := s.guildMap[member.GuildID]
 	if !ok {
 		return ErrStateNotFound
@@ -512,15 +635,21 @@ func (s *State) memberAdd(member *Member) error {
 		return ErrStateNotFound
 	}
 
-	m, ok := members[member.userID()]
+	m, ok := members[uid]
 	if !ok {
-		members[member.userID()] = member
+		members[uid] = member
 		guild.Members = append(guild.Members, member)
 	} else {
 		// We are about to replace `m` in the state with `member`, but first we need to
 		// make sure we preserve any fields that the `member` doesn't contain from `m`.
 		if member.JoinedAt.IsZero() {
 			member.JoinedAt = m.JoinedAt
+		}
+		if member.User == nil && m.User != nil {
+			member.User = m.User
+		}
+		if member.UserID == "" {
+			member.UserID = uid
 		}
 		*m = *member
 	}
@@ -544,6 +673,9 @@ func (s *State) MemberAdd(member *Member) error {
 func (s *State) MemberRemove(member *Member) error {
 	if s == nil {
 		return ErrNilState
+	}
+	if member == nil {
+		return ErrStateNotFound
 	}
 
 	guild, err := s.Guild(member.GuildID)
@@ -791,6 +923,9 @@ func (s *State) ThreadListSync(tls *ThreadListSync) error {
 	index := 0
 outer:
 	for _, t := range guild.Threads {
+		if t == nil {
+			continue
+		}
 		if !t.ThreadMetadata.Archived && tls.ChannelIDs != nil {
 			for _, v := range tls.ChannelIDs {
 				if t.ParentID == v {
@@ -806,11 +941,17 @@ outer:
 	}
 	guild.Threads = guild.Threads[:index]
 	for _, t := range tls.Threads {
+		if t == nil {
+			continue
+		}
 		s.channelMap[t.ID] = t
 		guild.Threads = append(guild.Threads, t)
 	}
 
 	for _, m := range tls.Members {
+		if m == nil {
+			continue
+		}
 		if c, ok := s.channelMap[m.ID]; ok {
 			c.Member = m
 		}
@@ -1103,19 +1244,144 @@ func (s *State) Message(channelID, messageID string) (*Message, error) {
 	return nil, ErrStateNotFound
 }
 
-// OnReady takes a Ready event and updates all internal state.
+func filterNilChannels(in []*Channel) []*Channel {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilMembers(in []*Member) []*Member {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilVoiceStates(in []*VoiceState) []*VoiceState {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilRoles(in []*Role) []*Role {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilPresences(in []*Presence) []*Presence {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilEmojis(in []*Emoji) []*Emoji {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilStickers(in []*Sticker) []*Sticker {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilGuilds(in []*Guild) []*Guild {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilUsers(in []*User) []*User {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func filterNilRelationships(in []*Relationship) []*Relationship {
+	out := in[:0]
+	for _, v := range in {
+		if v != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func sanitizeGuildSlices(g *Guild) {
+	if g == nil {
+		return
+	}
+	g.Channels = filterNilChannels(g.Channels)
+	g.Threads = filterNilChannels(g.Threads)
+	g.Members = filterNilMembers(g.Members)
+	g.Roles = filterNilRoles(g.Roles)
+	g.Presences = filterNilPresences(g.Presences)
+	g.VoiceStates = filterNilVoiceStates(g.VoiceStates)
+	g.Emojis = filterNilEmojis(g.Emojis)
+	g.Stickers = filterNilStickers(g.Stickers)
+}
+
+// onReady takes a Ready event and updates all internal state.
 func (s *State) onReady(se *Session, r *Ready) (err error) {
 	if s == nil {
 		return ErrNilState
+	}
+	if r == nil {
+		return nil
 	}
 
 	s.Lock()
 	defer s.Unlock()
 
+	r.PrivateChannels = filterNilChannels(r.PrivateChannels)
+	r.Users = filterNilUsers(r.Users)
+	r.Relationships = filterNilRelationships(r.Relationships)
+	for _, g := range r.Guilds {
+		sanitizeGuildSlices(g)
+	}
+
 	if se.Account == AccountUser {
 		// DEDUPE_USER_OBJECTS replaces embedded User objects with user_id and
 		// moves users into r.Users. Merge any merged_members then rehydrate
-		// members before exposing State.
+		// members before exposing State. Keep nil guild slots until merged_rows
+		// alignment has been resolved.
 		if len(r.MergedMembers) > 0 {
 			ids := make([]string, len(r.Guilds))
 			for i, g := range r.Guilds {
@@ -1126,15 +1392,16 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 			applyMergedMembersToGuilds(r.Guilds, ids, r.MergedMembers)
 		}
 		hydrateDedupedMembers(r)
+		// READY carries the full relationship list; replace any stale cache.
+		s.relationshipMap = make(map[string]*Relationship)
 		for _, rel := range r.Relationships {
 			if rel != nil {
-				if s.relationshipMap == nil {
-					s.relationshipMap = map[string]*Relationship{}
-				}
-				s.relationshipMap[rel.ID] = rel
+				s.relationshipMap[rel.ID] = cloneRelationship(rel)
 			}
 		}
 	}
+
+	r.Guilds = filterNilGuilds(r.Guilds)
 
 	// We must track at least the current user for Voice, even
 	// if state is disabled, store the bare essentials.
@@ -1153,17 +1420,27 @@ func (s *State) onReady(se *Session, r *Ready) (err error) {
 	}
 
 	s.Ready = *r
+	s.Ready.AuthToken = ""
 
 	for _, g := range s.Guilds {
+		if g == nil {
+			continue
+		}
 		s.guildMap[g.ID] = g
 		s.createMemberMap(g)
 
 		for _, c := range g.Channels {
+			if c == nil {
+				continue
+			}
 			s.channelMap[c.ID] = c
 		}
 	}
 
 	for _, c := range s.PrivateChannels {
+		if c == nil {
+			continue
+		}
 		s.channelMap[c.ID] = c
 	}
 
@@ -1181,7 +1458,19 @@ func (s *State) Relationship(id string) (*Relationship, error) {
 	if !ok || rel == nil {
 		return nil, ErrStateNotFound
 	}
-	return rel, nil
+	return cloneRelationship(rel), nil
+}
+
+func cloneRelationship(r *Relationship) *Relationship {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	if r.User != nil {
+		u := *r.User
+		out.User = &u
+	}
+	return &out
 }
 
 func (s *State) relationshipAdd(t *RelationshipAdd) error {
@@ -1193,7 +1482,7 @@ func (s *State) relationshipAdd(t *RelationshipAdd) error {
 	if s.relationshipMap == nil {
 		s.relationshipMap = make(map[string]*Relationship)
 	}
-	s.relationshipMap[t.ID] = t.Relationship
+	s.relationshipMap[t.ID] = cloneRelationship(t.Relationship)
 	return nil
 }
 
@@ -1206,7 +1495,7 @@ func (s *State) relationshipUpdate(t *RelationshipUpdate) error {
 	if s.relationshipMap == nil {
 		s.relationshipMap = make(map[string]*Relationship)
 	}
-	s.relationshipMap[t.ID] = t.Relationship
+	s.relationshipMap[t.ID] = cloneRelationship(t.Relationship)
 	return nil
 }
 
@@ -1265,6 +1554,9 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 
 		err = s.GuildRemove(t.Guild)
 	case *GuildMemberAdd:
+		if t.Member == nil {
+			return nil
+		}
 		var guild *Guild
 		// Updates the MemberCount of the guild.
 		guild, err = s.Guild(t.Member.GuildID)
@@ -1278,17 +1570,20 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			err = s.MemberAdd(t.Member)
 		}
 	case *GuildMemberUpdate:
-		if s.TrackMembers {
-			var old *Member
-			old, err = s.Member(t.GuildID, t.User.ID)
-			if err == nil {
-				oldCopy := *old
-				t.BeforeUpdate = &oldCopy
+		if s.TrackMembers && t.Member != nil {
+			if id := t.Member.userID(); id != "" {
+				if old, merr := s.Member(t.Member.GuildID, id); merr == nil {
+					oldCopy := *old
+					t.BeforeUpdate = &oldCopy
+				}
 			}
 
 			err = s.MemberAdd(t.Member)
 		}
 	case *GuildMemberRemove:
+		if t.Member == nil {
+			return nil
+		}
 		var guild *Guild
 		// Updates the MemberCount of the guild.
 		guild, err = s.Guild(t.Member.GuildID)
@@ -1299,10 +1594,11 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 
 		// Removes member from the cache if tracking is enabled.
 		if s.TrackMembers {
-			old, err := s.Member(t.Member.GuildID, t.Member.User.ID)
-			if err == nil {
-				oldCopy := *old
-				t.BeforeDelete = &oldCopy
+			if id := t.Member.userID(); id != "" {
+				if old, merr := s.Member(t.Member.GuildID, id); merr == nil {
+					oldCopy := *old
+					t.BeforeDelete = &oldCopy
+				}
 			}
 
 			err = s.MemberRemove(t.Member)
@@ -1310,6 +1606,9 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 	case *GuildMembersChunk:
 		if s.TrackMembers {
 			for i := range t.Members {
+				if t.Members[i] == nil {
+					continue
+				}
 				t.Members[i].GuildID = t.GuildID
 				err = s.MemberAdd(t.Members[i])
 			}
@@ -1473,6 +1772,11 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 			if t.Status == StatusOffline {
 				return
 			}
+			if t.User == nil || t.User.ID == "" {
+				// Presence event without an embedded user (deduped payload);
+				// there is no member data to reconcile.
+				return
+			}
 
 			var m *Member
 			m, err = s.Member(t.GuildID, t.User.ID)
@@ -1484,7 +1788,9 @@ func (s *State) OnInterface(se *Session, i interface{}) (err error) {
 					User:    t.User,
 				}
 			} else {
-				if t.User.Username != "" {
+				if m.User == nil {
+					m.User = t.User
+				} else if t.User.Username != "" {
 					m.User.Username = t.User.Username
 				}
 			}

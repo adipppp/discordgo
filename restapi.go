@@ -103,11 +103,17 @@ type RequestConfig struct {
 }
 
 // newRequestConfig returns a new HTTP request configuration based on parameters in Session.
-func newRequestConfig(s *Session, req *http.Request) *RequestConfig {
+func newRequestConfig(s *Session, req *http.Request, client *http.Client) *RequestConfig {
+	if s.Account == AccountUser && client != nil {
+		// Give per-request options a private copy so in-place Client.Transport or
+		// Client.Jar field mutation cannot alter the identity-bound session client.
+		cc := *client
+		client = &cc
+	}
 	return &RequestConfig{
 		ShouldRetryOnRateLimit: s.ShouldRetryOnRateLimit,
 		MaxRestRetries:         s.MaxRestRetries,
-		Client:                 s.httpClient(),
+		Client:                 client,
 		Request:                req,
 	}
 }
@@ -195,8 +201,8 @@ func (s *Session) RequestRaw(method, urlStr, contentType string, b []byte, bucke
 // RequestWithLockedBucket makes a request using a bucket that's already been locked
 func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b []byte, bucket *Bucket, sequence int, options ...RequestOption) (response []byte, err error) {
 	if s.Debug {
-		log.Printf("API REQUEST %8s :: %s\n", method, urlStr)
-		log.Printf("API REQUEST  PAYLOAD :: [%s]\n", string(b))
+		log.Printf("API REQUEST %8s :: %s\n", method, s.redactRequestURL(urlStr))
+		log.Printf("API REQUEST  PAYLOAD :: [%s]\n", s.redactGatewayPayload(b))
 	}
 
 	req, err := http.NewRequest(method, urlStr, bytes.NewBuffer(b))
@@ -205,13 +211,24 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		return
 	}
 
+	var reqClient *http.Client
+	if s.Account == AccountUser {
+		// Capture token, snapshot, and client once so the applied headers/cookies
+		// and the client that executes the request come from one identity generation.
+		token, snapshot, client := s.identityRequestState()
+		applyUserIdentity(req, token, snapshot, client)
+		reqClient = client
+	} else {
+		s.applyAuthorizationAndIdentity(req)
+		reqClient = s.httpClient()
+	}
+
 	// Discord's API returns a 400 Bad Request is Content-Type is set, but the
-	// request body is empty.
+	// request body is empty. Applied after identity headers so a snapshot cannot
+	// override the body's content type.
 	if b != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
-
-	s.applyAuthorizationAndIdentity(req)
 
 	// Identity-bound user sessions must not allow per-request header options to
 	// rewrite the headers that describe the client identity.
@@ -220,13 +237,21 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		identityHeaders = identityHeaderValues(req.Header)
 	}
 
-	cfg := newRequestConfig(s, req)
+	cfg := newRequestConfig(s, req, reqClient)
 	expectedClient := cfg.Client
+	var expectedTransport http.RoundTripper
+	var expectedJar http.CookieJar
+	if s.Account == AccountUser && expectedClient != nil {
+		expectedTransport = expectedClient.Transport
+		expectedJar = expectedClient.Jar
+	}
 	for _, opt := range options {
 		opt(cfg)
 	}
 	if s.Account == AccountUser {
-		if cfg.Client != expectedClient {
+		if cfg.Client == nil || cfg.Client != expectedClient ||
+			!sameInterfaceValue(cfg.Client.Transport, expectedTransport) ||
+			!sameInterfaceValue(cfg.Client.Jar, expectedJar) {
 			bucket.Release(nil)
 			return nil, ErrUserTransportMismatch
 		}
@@ -242,13 +267,14 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 
 	if s.Debug {
 		for k, v := range req.Header {
-			log.Printf("API REQUEST   HEADER :: [%s] = %+v\n", k, v)
+			log.Printf("API REQUEST   HEADER :: [%s] = %+v\n", k, s.redactRequestHeader(k, v))
 		}
 	}
 
 	resp, err := cfg.Client.Do(req)
 	if err != nil {
 		bucket.Release(nil)
+		err = s.redactTransportError(err, req)
 		return
 	}
 	defer func() {
@@ -272,9 +298,9 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 
 		log.Printf("API RESPONSE  STATUS :: %s\n", resp.Status)
 		for k, v := range resp.Header {
-			log.Printf("API RESPONSE  HEADER :: [%s] = %+v\n", k, v)
+			log.Printf("API RESPONSE  HEADER :: [%s] = %+v\n", k, s.redactRequestHeader(k, v))
 		}
-		log.Printf("API RESPONSE    BODY :: [%s]\n\n\n", response)
+		log.Printf("API RESPONSE    BODY :: [%s]\n\n\n", s.redactGatewayPayload(response))
 	}
 
 	switch resp.StatusCode {
@@ -291,7 +317,7 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		// Retry sending request if possible
 		if sequence < cfg.MaxRestRetries {
 
-			s.log(LogInformational, "%s Failed (%s), Retrying...", urlStr, resp.Status)
+			s.log(LogInformational, "%s Failed (%s), Retrying...", s.redactRequestURL(urlStr), resp.Status)
 			response, err = s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucketObject(bucket), sequence+1, options...)
 		} else {
 			err = fmt.Errorf("Exceeded Max retries HTTP %s, %s", resp.Status, response)
@@ -305,8 +331,8 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		}
 
 		if cfg.ShouldRetryOnRateLimit {
-			s.log(LogInformational, "Rate Limiting %s, retry in %v", urlStr, rl.RetryAfter)
-			s.handleEvent(rateLimitEventType, &RateLimit{TooManyRequests: &rl, URL: urlStr})
+			s.log(LogInformational, "Rate Limiting %s, retry in %v", s.redactRequestURL(urlStr), rl.RetryAfter)
+			s.handleEvent(rateLimitEventType, &RateLimit{TooManyRequests: &rl, URL: s.redactRequestURL(urlStr)})
 
 			time.Sleep(rl.RetryAfter)
 			// we can make the above smarter
@@ -314,12 +340,12 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 
 			response, err = s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucketObject(bucket), sequence, options...)
 		} else {
-			err = &RateLimitError{&RateLimit{TooManyRequests: &rl, URL: urlStr}}
+			err = &RateLimitError{&RateLimit{TooManyRequests: &rl, URL: s.redactRequestURL(urlStr)}}
 		}
 	case http.StatusUnauthorized:
 		if s.Account == AccountUser {
 			s.log(LogInformational, ErrUserUnauthorized.Error())
-			err = &userUnauthorizedError{newRestError(req, resp, response)}
+			err = &userUnauthorizedError{s.sanitizeRESTError(newRestError(req, resp, response))}
 			return
 		}
 		if strings.Index(s.getToken(), "Bot ") != 0 {
@@ -328,7 +354,7 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		err = newRestError(req, resp, response)
 		return
 	default: // Error condition
-		err = newRestError(req, resp, response)
+		err = s.sanitizeRESTError(newRestError(req, resp, response))
 	}
 
 	return

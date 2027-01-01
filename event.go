@@ -195,6 +195,14 @@ func (s *Session) handleEvent(t string, i interface{}) {
 	// All events are dispatched internally first.
 	s.onInterface(i)
 
+	// READY carries the live user token only for internal token rotation; do
+	// not propagate it to user handlers.
+	if s.Account == AccountUser {
+		if r, ok := i.(*Ready); ok && r != nil {
+			r.AuthToken = ""
+		}
+	}
+
 	// Then they are dispatched to anyone handling interface{} events.
 	s.handle(interfaceEventType, i)
 
@@ -205,15 +213,27 @@ func (s *Session) handleEvent(t string, i interface{}) {
 // setGuildIds will set the GuildID on all the members of a guild.
 // This is done as event data does not have it set.
 func setGuildIds(g *Guild) {
+	if g == nil {
+		return
+	}
 	for _, c := range g.Channels {
+		if c == nil {
+			continue
+		}
 		c.GuildID = g.ID
 	}
 
 	for _, m := range g.Members {
+		if m == nil {
+			continue
+		}
 		m.GuildID = g.ID
 	}
 
 	for _, vs := range g.VoiceStates {
+		if vs == nil {
+			continue
+		}
 		vs.GuildID = g.ID
 	}
 }

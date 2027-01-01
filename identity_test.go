@@ -52,6 +52,13 @@ func TestNewUserValidation(t *testing.T) {
 	if _, err := NewUser("abc", nil); !errors.Is(err, ErrIdentityRequired) {
 		t.Fatalf("expected ErrIdentityRequired for nil identity, got %v", err)
 	}
+	if _, err := NewUser("", identity); !errors.Is(err, ErrUserTokenRequired) {
+		t.Fatalf("expected ErrUserTokenRequired for empty token, got %v", err)
+	}
+	var typedNil *DynamicIdentity
+	if _, err := NewUser("abc", typedNil); !errors.Is(err, ErrIdentityRequired) {
+		t.Fatalf("expected ErrIdentityRequired for typed nil identity, got %v", err)
+	}
 
 	s, err := NewUser("abc", identity)
 	if err != nil {
@@ -210,11 +217,31 @@ func TestUserProtectedHeaderOverride(t *testing.T) {
 		t.Errorf("non-canonical protected header key should be rejected, got %v", err)
 	}
 
-	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader("X-Custom", "ok")); err != nil {
+	_, err = s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader("X-Custom", "ok"))
+	if err != nil {
 		t.Fatalf("non-protected header override should be allowed, got %v", err)
 	}
 	if captured == nil || captured.Header.Get("X-Custom") != "ok" {
 		t.Errorf("expected X-Custom header passed through, got %v", captured)
+	}
+
+	snap := testIdentity()
+	snap.RESTHeaders.Set("Sec-Ch-Ua", `"Chromium";v="120"`)
+	s2, err := NewUser("raw-token", StaticIdentity{Identity: snap})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s2.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	if _, err := s2.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader("Sec-Ch-Ua", "evil")); !errors.Is(err, ErrUserHeaderOverride) {
+		t.Errorf("snapshot-supplied header override should be rejected, got %v", err)
 	}
 }
 
@@ -318,6 +345,28 @@ func TestGatewayCloseClassification(t *testing.T) {
 	if _, ok := wrapped.(*GatewayCloseError); !ok {
 		t.Errorf("expected *GatewayCloseError, got %T", wrapped)
 	}
+
+	orig := &GatewayCloseError{Code: 4005, Text: "already"}
+	s.recordGatewayClose(orig)
+	orig.Code = 1234
+	if got := s.LastGatewayClose(); got == nil || got.Code != 4005 {
+		t.Errorf("recordGatewayClose must copy input, got %+v", got)
+	}
+
+	// Bot sessions must keep the raw websocket error and not record close state.
+	bot := &Session{Account: AccountBot}
+	botRaw := &websocket.CloseError{Code: 4004, Text: "auth"}
+	if got := bot.wrapGatewayReadError(botRaw); got != botRaw {
+		t.Errorf("bot wrapGatewayReadError changed error to %T", got)
+	}
+	if got := bot.LastGatewayClose(); got != nil {
+		t.Errorf("bot wrapGatewayReadError recorded close: %+v", got)
+	}
+
+	s.clearGatewayClose()
+	if got := s.LastGatewayClose(); got != nil {
+		t.Errorf("clearGatewayClose left recorded close: %+v", got)
+	}
 }
 
 func TestUserCloseSmoke(t *testing.T) {
@@ -331,7 +380,7 @@ func TestUserCloseSmoke(t *testing.T) {
 }
 
 func TestGatewayCloseWhileSessionLocked(t *testing.T) {
-	s, err := New("bot-token")
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,6 +503,14 @@ func TestReadyDedupeAndSupplemental(t *testing.T) {
 	_ = bare.AvatarURL("64")
 	_ = bare.BannerURL("64")
 	_ = bare.DisplayName()
+
+	updatedUser := &User{ID: "u1", Username: "alice-updated"}
+	if err := state.applyReadySupplemental(&ReadySupplemental{Users: []*User{updatedUser}}); err != nil {
+		t.Fatalf("applyReadySupplemental users returned error: %v", err)
+	}
+	if member.User != updatedUser {
+		t.Errorf("supplemental user did not replace hydrated member.User: %+v", member.User)
+	}
 
 	merged := &ReadySupplemental{
 		MergedMembers: json.RawMessage(`[[{"guild_id":"g1","user_id":"u2"}]]`),
@@ -584,6 +641,18 @@ func TestUserUnauthorizedError(t *testing.T) {
 	var restErr *RESTError
 	if !errors.As(err, &restErr) {
 		t.Fatalf("expected errors.As *RESTError, got %T", err)
+	}
+	if got := restErr.Request.Header.Get("Authorization"); got != "" {
+		t.Errorf("RESTError retained Authorization: %q", got)
+	}
+	if got := restErr.Request.Header.Get("Cookie"); got != "" {
+		t.Errorf("RESTError retained Cookie: %q", got)
+	}
+	if got := restErr.Request.Header.Get("X-Super-Properties"); got != "" {
+		t.Errorf("RESTError retained X-Super-Properties: %q", got)
+	}
+	if restErr.Response.Request != nil && restErr.Response.Request.Header.Get("Authorization") != "" {
+		t.Errorf("RESTError response retained Authorization")
 	}
 }
 
@@ -734,5 +803,687 @@ func TestCacheClientStateMerge(t *testing.T) {
 	}
 	if merged.ReadStateVersion != 7 {
 		t.Errorf("merged ReadStateVersion = %d, want 7", merged.ReadStateVersion)
+	}
+}
+
+func TestIdentitySanitizeNonCanonicalCredentialHeaders(t *testing.T) {
+	snapshot := testIdentity()
+	snapshot.RESTHeaders["authorization"] = []string{"stale-token"}
+	snapshot.RESTHeaders["COOKIE"] = []string{"session=stale"}
+	snapshot.GatewayHeaders["authorization"] = []string{"stale-token"}
+	snapshot.GatewayHeaders["cookie"] = []string{"session=stale"}
+
+	s, err := NewUser("fresh-token", StaticIdentity{Identity: snapshot})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	stored := s.currentIdentitySnapshot()
+	for _, hdrs := range []http.Header{stored.RESTHeaders, stored.GatewayHeaders} {
+		for k := range hdrs {
+			if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Cookie") {
+				t.Errorf("credential header survived sanitize: %q", k)
+			}
+		}
+	}
+
+	var captured *http.Request
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil); err != nil {
+		t.Fatalf("Request returned error: %v", err)
+	}
+	if got := captured.Header.Values("Authorization"); len(got) != 1 || got[0] != "fresh-token" {
+		t.Errorf("Authorization values = %v, want [fresh-token]", got)
+	}
+	for k, values := range captured.Header {
+		if k != "Authorization" && strings.EqualFold(k, "Authorization") {
+			t.Errorf("non-canonical authorization key survived: %q", k)
+		}
+		if strings.EqualFold(k, "cookie") && strings.Contains(strings.Join(values, ";"), "stale") {
+			t.Errorf("stale non-canonical cookie survived: %q=%v", k, values)
+		}
+	}
+}
+
+func TestUserHeaderGuardDeterministic(t *testing.T) {
+	snapshot := testIdentity()
+	// Case-variant duplicates plus stale credentials must not make the guard
+	// flip between accept and reject across calls.
+	snapshot.RESTHeaders["origin"] = []string{"https://discord.com"}
+	snapshot.RESTHeaders["authorization"] = []string{"stale-token"}
+	snapshot.RESTHeaders["cookie"] = []string{"session=stale"}
+
+	s, err := NewUser("fresh-token", StaticIdentity{Identity: snapshot})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	for i := 0; i < 100; i++ {
+		if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil); err != nil {
+			t.Fatalf("iteration %d: legitimate request rejected: %v", i, err)
+		}
+	}
+	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil, WithHeader("Origin", "https://evil")); !errors.Is(err, ErrUserHeaderOverride) {
+		t.Errorf("expected protected header override rejection, got %v", err)
+	}
+}
+
+func TestIdentifyDoesNotPolluteReadyClientState(t *testing.T) {
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.cacheClientStateFromReady(&Ready{APICodeVersion: 9})
+
+	snapshot := testIdentity()
+	snapshot.ClientState = &IdentifyClientState{ReadStateVersion: 11, APICodeVersion: 1}
+
+	s.tokenMu.Lock()
+	ident := s.prepareIdentifyLocked("raw-token", snapshot)
+	s.tokenMu.Unlock()
+
+	if ident.ClientState == nil || ident.ClientState.ReadStateVersion != 11 {
+		t.Fatalf("expected refreshed ReadStateVersion 11 in packet, got %+v", ident.ClientState)
+	}
+	if ident.ClientState.APICodeVersion != 9 {
+		t.Errorf("expected READY-cached APICodeVersion 9 in packet, got %d", ident.ClientState.APICodeVersion)
+	}
+	if s.Identify.ClientState == nil || s.Identify.ClientState.ReadStateVersion != 0 {
+		t.Errorf("identify polluted READY cache with snapshot state: %+v", s.Identify.ClientState)
+	}
+	if s.Identify.ClientState == nil || s.Identify.ClientState.APICodeVersion != 9 {
+		t.Errorf("READY cache APICodeVersion lost: %+v", s.Identify.ClientState)
+	}
+}
+
+func TestMemberEventsDedupeNilUser(t *testing.T) {
+	st := NewState()
+	st.TrackMembers = true
+	se := &Session{Account: AccountUser, StateEnabled: true, State: st}
+	if err := st.GuildAdd(&Guild{ID: "g1"}); err != nil {
+		t.Fatalf("GuildAdd returned error: %v", err)
+	}
+
+	upd := &GuildMemberUpdate{Member: &Member{GuildID: "g1", UserID: "u1", Nick: "nick"}}
+	if err := st.OnInterface(se, upd); err != nil {
+		t.Fatalf("GuildMemberUpdate with nil User: %v", err)
+	}
+	m, err := st.Member("g1", "u1")
+	if err != nil || m.Nick != "nick" {
+		t.Fatalf("expected cached member u1 with nick, got %+v, %v", m, err)
+	}
+
+	rem := &GuildMemberRemove{Member: &Member{GuildID: "g1", UserID: "u1"}}
+	if err := st.OnInterface(se, rem); err != nil {
+		t.Fatalf("GuildMemberRemove with nil User: %v", err)
+	}
+	if _, err := st.Member("g1", "u1"); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("expected member removed, got %v", err)
+	}
+
+	pres := &PresenceUpdate{Presence: Presence{Status: StatusOnline}, GuildID: "g1"}
+	if err := st.OnInterface(se, pres); err != nil {
+		t.Fatalf("PresenceUpdate with nil User: %v", err)
+	}
+}
+
+func TestRelationshipReturnsCopy(t *testing.T) {
+	st := NewState()
+	if err := st.relationshipAdd(&RelationshipAdd{Relationship: &Relationship{
+		ID:   "u1",
+		Type: 1,
+		User: &User{ID: "u1", Username: "orig"},
+	}}); err != nil {
+		t.Fatalf("relationshipAdd returned error: %v", err)
+	}
+	rel, err := st.Relationship("u1")
+	if err != nil {
+		t.Fatalf("Relationship returned error: %v", err)
+	}
+	rel.Type = 99
+	rel.User.Username = "mutated"
+	again, err := st.Relationship("u1")
+	if err != nil {
+		t.Fatalf("Relationship returned error: %v", err)
+	}
+	if again.Type != 1 {
+		t.Errorf("caller mutation leaked into cached relationship: %d", again.Type)
+	}
+	if again.User == nil || again.User.Username != "orig" {
+		t.Errorf("caller mutation leaked into cached relationship user: %+v", again.User)
+	}
+}
+
+func TestPresenceDedupedNilUser(t *testing.T) {
+	st := NewState()
+	se := &Session{Account: AccountUser, StateEnabled: true, State: st}
+	if err := st.GuildAdd(&Guild{ID: "g1"}); err != nil {
+		t.Fatalf("GuildAdd returned error: %v", err)
+	}
+	if err := st.PresenceAdd("g1", &Presence{UserID: "u1", Status: StatusOnline}); err != nil {
+		t.Fatalf("PresenceAdd deduped returned error: %v", err)
+	}
+	p, err := st.Presence("g1", "u1")
+	if err != nil || p.Status != StatusOnline {
+		t.Fatalf("Presence(u1) = %+v, %v", p, err)
+	}
+	if err := st.PresenceRemove("g1", &Presence{UserID: "u1"}); err != nil {
+		t.Fatalf("PresenceRemove deduped returned error: %v", err)
+	}
+	if _, err := st.Presence("g1", "u1"); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("expected presence removed, got %v", err)
+	}
+
+	// PresenceUpdate event with a nil User and presence tracking enabled must
+	// not panic on deduped payloads.
+	st.TrackPresences = true
+	if err := st.OnInterface(se, &PresenceUpdate{Presence: Presence{Status: StatusOnline}, GuildID: "g1"}); err != nil {
+		t.Fatalf("PresenceUpdate nil User returned error: %v", err)
+	}
+
+	if _, err := st.Presence("g1", ""); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("Presence with empty id = %v, want ErrStateNotFound", err)
+	}
+	if err := st.PresenceRemove("g1", &Presence{}); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("PresenceRemove with empty id = %v, want ErrStateNotFound", err)
+	}
+}
+
+func TestMemberUpdatePreservesHydratedUser(t *testing.T) {
+	st := NewState()
+	st.TrackMembers = true
+	se := &Session{Account: AccountUser, StateEnabled: true, State: st}
+	if err := st.GuildAdd(&Guild{ID: "g1"}); err != nil {
+		t.Fatalf("GuildAdd returned error: %v", err)
+	}
+	if err := st.MemberAdd(&Member{GuildID: "g1", User: &User{ID: "u1", Username: "dave"}, UserID: "u1"}); err != nil {
+		t.Fatalf("MemberAdd returned error: %v", err)
+	}
+	if err := st.OnInterface(se, &GuildMemberUpdate{Member: &Member{GuildID: "g1", UserID: "u1", Nick: "newnick"}}); err != nil {
+		t.Fatalf("GuildMemberUpdate returned error: %v", err)
+	}
+	m, err := st.Member("g1", "u1")
+	if err != nil {
+		t.Fatalf("Member returned error: %v", err)
+	}
+	if m.Nick != "newnick" {
+		t.Errorf("expected nick newnick, got %q", m.Nick)
+	}
+	if m.User == nil || m.User.Username != "dave" {
+		t.Errorf("deduped member update erased hydrated user: %+v", m.User)
+	}
+}
+
+func TestCreateMemberMapSkipsNilMembers(t *testing.T) {
+	st := NewState()
+	if err := st.GuildAdd(&Guild{ID: "g1", Members: []*Member{
+		nil,
+		{User: &User{ID: "u1"}},
+		{},
+	}}); err != nil {
+		t.Fatalf("GuildAdd with nil/empty members returned error: %v", err)
+	}
+	if _, err := st.Member("g1", "u1"); err != nil {
+		t.Errorf("expected member u1, got %v", err)
+	}
+	var nilMember *Member
+	if nilMember.userID() != "" {
+		t.Errorf("nil Member.userID() = %q", nilMember.userID())
+	}
+	if err := st.MemberRemove(nil); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("MemberRemove(nil) = %v, want ErrStateNotFound", err)
+	}
+}
+
+func TestReadySupplementalHydratesUsers(t *testing.T) {
+	u := &User{ID: "u9", Username: "eve"}
+	guild := &Guild{ID: "g9"}
+	st := NewState()
+	st.Guilds = []*Guild{guild}
+	st.Users = []*User{u}
+	rs := &ReadySupplemental{
+		Users:         []*User{u},
+		MergedMembers: json.RawMessage(`[[{"guild_id":"g9","user_id":"u9","nick":"n9"}]]`),
+	}
+	if err := st.applyReadySupplemental(rs); err != nil {
+		t.Fatalf("applyReadySupplemental returned error: %v", err)
+	}
+	m, err := st.Member("g9", "u9")
+	if err != nil {
+		t.Fatalf("Member returned error: %v", err)
+	}
+	if m.Nick != "n9" {
+		t.Errorf("expected nick n9, got %q", m.Nick)
+	}
+	if m.User == nil || m.User.Username != "eve" {
+		t.Errorf("supplemental member not hydrated: %+v", m.User)
+	}
+	found := false
+	for _, su := range st.Users {
+		if su != nil && su.ID == "u9" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("supplemental user not merged into State.Users")
+	}
+}
+
+func TestMergedMembersPartialDoesNotClearFlags(t *testing.T) {
+	guild := &Guild{ID: "g1", Members: []*Member{
+		{GuildID: "g1", UserID: "u1", Deaf: true, Mute: true, Pending: true},
+	}}
+	st := NewState()
+	st.Guilds = []*Guild{guild}
+	rs := &ReadySupplemental{
+		MergedMembers: json.RawMessage(`[[{"guild_id":"g1","user_id":"u1","nick":"n1"}]]`),
+	}
+	if err := st.applyReadySupplemental(rs); err != nil {
+		t.Fatalf("applyReadySupplemental returned error: %v", err)
+	}
+	m, err := st.Member("g1", "u1")
+	if err != nil {
+		t.Fatalf("Member returned error: %v", err)
+	}
+	if !m.Deaf || !m.Mute || !m.Pending {
+		t.Errorf("partial merged member cleared boolean flags: %+v", m)
+	}
+	if m.Nick != "n1" {
+		t.Errorf("expected nick n1, got %q", m.Nick)
+	}
+
+	rs2 := &ReadySupplemental{
+		MergedMembers: json.RawMessage(`[[{"guild_id":"g1","user_id":"u1","mute":false}]]`),
+	}
+	if err := st.applyReadySupplemental(rs2); err != nil {
+		t.Fatalf("applyReadySupplemental returned error: %v", err)
+	}
+	m, err = st.Member("g1", "u1")
+	if err != nil {
+		t.Fatalf("Member returned error: %v", err)
+	}
+	if m.Mute {
+		t.Errorf("explicit mute=false was not applied")
+	}
+	if !m.Deaf || !m.Pending {
+		t.Errorf("unrelated boolean flags cleared: %+v", m)
+	}
+}
+
+func TestRequestOptionClientMutationRejected(t *testing.T) {
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	evil := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("evil transport")
+	})
+	_, err = s.Request("GET", "https://discord.com/api/v9/test", nil, func(cfg *RequestConfig) {
+		cfg.Client.Transport = evil
+	})
+	if !errors.Is(err, ErrUserTransportMismatch) {
+		t.Errorf("expected ErrUserTransportMismatch on in-place transport mutation, got %v", err)
+	}
+	if sameInterfaceValue(s.Client.Transport, evil) {
+		t.Errorf("request option mutated the session client transport")
+	}
+}
+
+func TestRESTHeaderMapDropsStaleSuperProperties(t *testing.T) {
+	snapshot := IdentitySnapshot{
+		UserAgent:   "ua",
+		RESTHeaders: http.Header{"X-Super-Properties": []string{"stale"}},
+	}
+	s, err := NewUser("raw-token", StaticIdentity{Identity: snapshot})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	defer s.Close()
+	var captured *http.Request
+	s.Client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     make(http.Header),
+			Body:       ioutil.NopCloser(bytes.NewReader([]byte(`{}`))),
+			Request:    req,
+		}, nil
+	})
+	if _, err := s.Request("GET", "https://discord.com/api/v9/test", nil); err != nil {
+		t.Fatalf("Request returned error: %v", err)
+	}
+	if got := captured.Header.Get("X-Super-Properties"); got != "" {
+		t.Errorf("stale X-Super-Properties leaked: %q", got)
+	}
+}
+
+func TestSameInterfaceValueDistinguishesClosures(t *testing.T) {
+	mk := func(tag string) interface{} {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New(tag)
+		})
+	}
+	a, b := mk("a"), mk("b")
+	if sameInterfaceValue(a, b) {
+		t.Error("distinct closures reported equal")
+	}
+	if !sameInterfaceValue(a, a) {
+		t.Error("same interface value reported different")
+	}
+	if sameInterfaceValue(a, nil) || !sameInterfaceValue(nil, nil) {
+		t.Error("nil handling incorrect")
+	}
+}
+
+func TestRedactGatewayPayload(t *testing.T) {
+	payload := []byte(`{"type":"READY","auth_token":"live-secret","v":9}`)
+	user := &Session{Account: AccountUser}
+	got := user.redactGatewayPayload(payload)
+	if strings.Contains(got, "live-secret") {
+		t.Errorf("user payload not redacted: %s", got)
+	}
+	if !strings.Contains(got, `"[redacted]"`) {
+		t.Errorf("redaction marker missing: %s", got)
+	}
+
+	bot := &Session{Account: AccountBot}
+	if got := bot.redactGatewayPayload(payload); got != string(payload) {
+		t.Errorf("bot payload changed: %s", got)
+	}
+
+	plain := []byte(`{"type":"MESSAGE_CREATE","content":"hello"}`)
+	if got := user.redactGatewayPayload(plain); got != string(plain) {
+		t.Errorf("payload without auth_token changed: %s", got)
+	}
+
+	escaped := []byte(`{"auth\u005ftoken":"live-secret","nested":{"Auth_Token":"live-secret"}}`)
+	if got := user.redactGatewayPayload(escaped); strings.Contains(got, "live-secret") {
+		t.Errorf("escaped/nested token not redacted: %s", got)
+	}
+
+	tokenKey := []byte(`{"token":"voice-secret","user":{"token":"user-secret"}}`)
+	if got := user.redactGatewayPayload(tokenKey); strings.Contains(got, "secret") {
+		t.Errorf("token keys not redacted: %s", got)
+	}
+	extraKeys := []byte(`{"auth":{"access_token":"live-a","refresh_token":"live-b"},"authorization":"live-c","password":"live-d"}`)
+	if got := user.redactGatewayPayload(extraKeys); strings.Contains(got, "live-") {
+		t.Errorf("credential keys not redacted: %s", got)
+	}
+	if got := user.redactGatewayPayload([]byte("not-json-live")); got != "[redacted]" {
+		t.Errorf("non-JSON payload should fail closed, got %s", got)
+	}
+
+	if got := user.redactRequestHeader("Set-Cookie", []string{"session=live"}); len(got) != 1 || got[0] != "[redacted]" {
+		t.Errorf("user Set-Cookie header not redacted: %v", got)
+	}
+
+	if got := user.redactRequestHeader("Authorization", []string{"Bearer live-secret"}); len(got) != 1 || got[0] != "[redacted]" {
+		t.Errorf("user Authorization header not redacted: %v", got)
+	}
+	if got := user.redactRequestHeader("Cookie", []string{"session=live"}); len(got) != 1 || got[0] != "[redacted]" {
+		t.Errorf("user Cookie header not redacted: %v", got)
+	}
+	if got := bot.redactRequestHeader("Authorization", []string{"Bot x"}); len(got) != 1 || got[0] != "Bot x" {
+		t.Errorf("bot Authorization header changed: %v", got)
+	}
+
+	webhookURL := "https://discord.com/api/v9/webhooks/123/secret-hook-token"
+	if got := user.redactRequestURL(webhookURL); strings.Contains(got, "secret-hook-token") {
+		t.Errorf("webhook token not redacted from URL: %s", got)
+	}
+	webhookMsgURL := "https://discord.com/api/v9/webhooks/123/secret-hook-token/messages/456"
+	if got := user.redactRequestURL(webhookMsgURL); strings.Contains(got, "secret-hook-token") {
+		t.Errorf("webhook token in message URL not redacted: %s", got)
+	}
+	interactionURL := "https://discord.com/api/v9/interactions/123/secret-interaction-token/callback"
+	if got := user.redactRequestURL(interactionURL); strings.Contains(got, "secret-interaction-token") {
+		t.Errorf("interaction token not redacted from URL: %s", got)
+	}
+	if got := user.redactRequestURL("https://discord.com/api/v9/users/@me?token=secret-query"); strings.Contains(got, "secret-query") {
+		t.Errorf("query token not redacted from URL: %s", got)
+	}
+	if got := user.redactRequestURL("https://discord.com/api/v9/users/@me?access_token=secret-query"); strings.Contains(got, "secret-query") {
+		t.Errorf("query access_token not redacted from URL: %s", got)
+	}
+
+	cdnReq, _ := http.NewRequest("GET", "https://cdn.discordapp.com/avatars/1/2.png", nil)
+	applyUserIdentity(cdnReq, "live-secret", testIdentity(), nil)
+	if got := cdnReq.Header.Get("Authorization"); got != "" {
+		t.Errorf("user token sent to CDN: %q", got)
+	}
+	if got := cdnReq.Header.Get("X-Super-Properties"); got != "" {
+		t.Errorf("identity headers sent to CDN: %q", got)
+	}
+	apiReq, _ := http.NewRequest("GET", "https://discord.com/api/v9/users/@me", nil)
+	applyUserIdentity(apiReq, "live-secret", testIdentity(), nil)
+	if got := apiReq.Header.Get("Authorization"); got != "live-secret" {
+		t.Errorf("user token missing on API request: %q", got)
+	}
+}
+
+func TestRESTErrorsRedactUserCredentials(t *testing.T) {
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	req, _ := http.NewRequest("POST", "https://discord.com/api/v9/webhooks/123/secret-hook-token/messages/456", nil)
+	req.Header.Set("Authorization", "raw-token")
+	req.Header.Set("Cookie", "session=abc")
+	req.Header.Set("X-Super-Properties", "secret-props")
+	resp := &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Status:     "500 Internal Server Error",
+		Header:     http.Header{"Set-Cookie": []string{"session=abc"}},
+		Request:    req,
+	}
+	restErr := s.sanitizeRESTError(newRestError(req, resp, []byte(`{}`)))
+	if got := restErr.Request.Header.Get("Authorization"); got != "" {
+		t.Errorf("RESTError retained Authorization: %q", got)
+	}
+	if got := restErr.Request.Header.Get("Cookie"); got != "" {
+		t.Errorf("RESTError retained Cookie: %q", got)
+	}
+	if strings.Contains(restErr.Request.URL.String(), "secret-hook-token") {
+		t.Errorf("RESTError request URL leaked token: %s", restErr.Request.URL)
+	}
+	if restErr.Response.Request == nil || restErr.Response.Request.Header.Get("Authorization") != "" {
+		t.Errorf("RESTError response retained request credentials")
+	}
+	if got := restErr.Response.Header.Get("Set-Cookie"); got != "" {
+		t.Errorf("RESTError response retained Set-Cookie: %q", got)
+	}
+
+	uerr := &url.Error{Op: "Post", URL: req.URL.String(), Err: errors.New("timeout")}
+	redactedErr := s.redactTransportError(uerr, req)
+	var gotURLErr *url.Error
+	if !errors.As(redactedErr, &gotURLErr) {
+		t.Fatalf("expected *url.Error, got %T", redactedErr)
+	}
+	if strings.Contains(gotURLErr.Error(), "secret-hook-token") || strings.Contains(gotURLErr.URL, "secret-hook-token") {
+		t.Errorf("transport error leaked token: %v", gotURLErr)
+	}
+
+	bot := &Session{Account: AccountBot}
+	botReq, _ := http.NewRequest("GET", "https://discord.com/api/v9/webhooks/123/secret-bot-token", nil)
+	botReq.Header.Set("Authorization", "Bot bot-token")
+	botErr := bot.sanitizeRESTError(newRestError(botReq, &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Status:     "500 Internal Server Error",
+		Header:     http.Header{"Set-Cookie": []string{"session=bot"}},
+		Request:    botReq,
+	}, nil))
+	if botErr.Request.Header.Get("Authorization") != "Bot bot-token" || !strings.Contains(botErr.Request.URL.String(), "secret-bot-token") {
+		t.Errorf("bot RESTError changed: %+v", botErr.Request)
+	}
+	if botErr.Response.Header.Get("Set-Cookie") != "session=bot" {
+		t.Errorf("bot response headers changed: %v", botErr.Response.Header)
+	}
+}
+
+func TestReadyAndGuildNilElementsSafe(t *testing.T) {
+	st := NewState()
+	se := &Session{Account: AccountUser, StateEnabled: true, State: st}
+	if err := st.onReady(se, &Ready{Guilds: []*Guild{nil, {ID: "g1", Channels: []*Channel{nil}, Members: []*Member{nil}}}}); err != nil {
+		t.Fatalf("onReady with nil guild returned error: %v", err)
+	}
+	if len(st.Guilds) != 1 || st.Guilds[0] == nil {
+		t.Fatalf("nil guild retained after READY: %+v", st.Guilds)
+	}
+	if len(st.Guilds[0].Channels) != 0 || len(st.Guilds[0].Members) != 0 {
+		t.Errorf("nil guild elements retained after READY")
+	}
+
+	st2 := NewState()
+	g1 := &Guild{ID: "g1"}
+	g2 := &Guild{ID: "g2"}
+	se2 := &Session{Account: AccountUser, StateEnabled: true, State: st2}
+	ready := &Ready{
+		Guilds:        []*Guild{nil, g1, g2},
+		MergedMembers: json.RawMessage(`[[],[{"guild_id":"g1","user_id":"u1"}],[{"guild_id":"g2","user_id":"u2"}]]`),
+	}
+	if err := st2.onReady(se2, ready); err != nil {
+		t.Fatalf("onReady merged alignment returned error: %v", err)
+	}
+	if len(ready.Guilds) != 2 {
+		t.Fatalf("expected nil guild filtered after merge, got %d", len(ready.Guilds))
+	}
+	if _, err := st2.Member("g1", "u1"); err != nil {
+		t.Errorf("merged member misaligned for g1: %v", err)
+	}
+	if _, err := st2.Member("g2", "u2"); err != nil {
+		t.Errorf("merged member misaligned for g2: %v", err)
+	}
+	if _, err := st2.Member("g2", "u1"); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("g1 member leaked into g2")
+	}
+	setGuildIds(nil)
+	setGuildIds(&Guild{
+		Channels:    []*Channel{nil},
+		Members:     []*Member{nil},
+		VoiceStates: []*VoiceState{nil},
+	})
+	if err := st.GuildAdd(nil); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("GuildAdd(nil) = %v, want ErrStateNotFound", err)
+	}
+	if err := st.GuildRemove(nil); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("GuildRemove(nil) = %v, want ErrStateNotFound", err)
+	}
+	if err := st.GuildAdd(&Guild{
+		ID:       "g2",
+		Channels: []*Channel{nil},
+		Threads:  []*Channel{nil},
+		Members:  []*Member{nil},
+		Roles:    []*Role{nil},
+	}); err != nil {
+		t.Errorf("GuildAdd with nil elements returned error: %v", err)
+	}
+	g2, err := st.Guild("g2")
+	if err != nil {
+		t.Fatalf("Guild(g2) returned error: %v", err)
+	}
+	if len(g2.Channels) != 0 || len(g2.Threads) != 0 || len(g2.Members) != 0 || len(g2.Roles) != 0 {
+		t.Errorf("nil guild elements retained after GuildAdd")
+	}
+	if err := st.ThreadListSync(&ThreadListSync{
+		GuildID: "g2",
+		Threads: []*Channel{nil, {ID: "t1"}},
+		Members: []*ThreadMember{nil},
+	}); err != nil {
+		t.Errorf("ThreadListSync returned error: %v", err)
+	}
+}
+
+func TestReadyEventDoesNotExposeAuthToken(t *testing.T) {
+	s := &Session{Account: AccountUser}
+	var gotToken string
+	s.AddHandler(func(s *Session, r *Ready) {
+		gotToken = r.AuthToken
+	})
+	s.handleEvent("READY", &Ready{AuthToken: "live-token", SessionID: "sid"})
+	if gotToken != "" {
+		t.Errorf("READY handler received AuthToken: %q", gotToken)
+	}
+	if s.getToken() != "live-token" {
+		t.Errorf("internal token rotation lost, got %q", s.getToken())
+	}
+
+	st := NewState()
+	se := &Session{Account: AccountUser, StateEnabled: true, State: st}
+	if err := st.onReady(se, &Ready{AuthToken: "live-token"}); err != nil {
+		t.Fatalf("onReady returned error: %v", err)
+	}
+	if st.Ready.AuthToken != "" {
+		t.Errorf("State.Ready retained AuthToken")
+	}
+}
+
+func TestGuildMembersChunkSkipsNilMember(t *testing.T) {
+	st := NewState()
+	st.TrackMembers = true
+	se := &Session{Account: AccountUser, StateEnabled: true, State: st}
+	if err := st.GuildAdd(&Guild{ID: "g1"}); err != nil {
+		t.Fatalf("GuildAdd returned error: %v", err)
+	}
+	chunk := &GuildMembersChunk{
+		GuildID: "g1",
+		Members: []*Member{nil, {GuildID: "g1", UserID: "u1"}},
+	}
+	if err := st.OnInterface(se, chunk); err != nil {
+		t.Fatalf("GuildMembersChunk with nil member returned error: %v", err)
+	}
+	if _, err := st.Member("g1", "u1"); err != nil {
+		t.Errorf("expected member u1 after chunk, got %v", err)
+	}
+}
+
+func TestDedupeUserIDFallback(t *testing.T) {
+	if got := (&Member{User: &User{}, UserID: "u1"}).userID(); got != "u1" {
+		t.Errorf("Member.userID fallback = %q, want u1", got)
+	}
+	if got := (&Presence{User: &User{}, UserID: "u2"}).userID(); got != "u2" {
+		t.Errorf("Presence.userID fallback = %q, want u2", got)
+	}
+}
+
+func TestReadyResetsRelationships(t *testing.T) {
+	st := NewState()
+	se := &Session{Account: AccountUser, StateEnabled: false, State: st}
+	if err := st.onReady(se, &Ready{Relationships: []*Relationship{{ID: "u1", Type: 1}}}); err != nil {
+		t.Fatalf("first onReady: %v", err)
+	}
+	if _, err := st.Relationship("u1"); err != nil {
+		t.Fatalf("expected relationship after first READY: %v", err)
+	}
+	if err := st.onReady(se, &Ready{}); err != nil {
+		t.Fatalf("second onReady: %v", err)
+	}
+	if _, err := st.Relationship("u1"); !errors.Is(err, ErrStateNotFound) {
+		t.Errorf("stale relationship survived new READY: %v", err)
 	}
 }

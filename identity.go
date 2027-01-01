@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unsafe"
 
 	"github.com/gorilla/websocket"
 )
@@ -32,20 +36,285 @@ var userProtectedHeaders = []string{
 	"Referer",
 }
 
-// identityHeaderValues extracts all values for the protected headers,
-// case-insensitively and including non-canonical map keys.
+// identityHeaderValues snapshots every header present on the request, grouped
+// case-insensitively with sorted values, and always includes the protected
+// headers so per-request options can neither rewrite a snapshot-supplied
+// identity header nor add a protected header that was absent.
 func identityHeaderValues(h http.Header) map[string][]string {
-	out := make(map[string][]string, len(userProtectedHeaders))
+	out := make(map[string][]string, len(h)+len(userProtectedHeaders))
 	for _, key := range userProtectedHeaders {
-		var vals []string
-		for k, v := range h {
-			if strings.EqualFold(k, key) {
-				vals = append(vals, v...)
-			}
-		}
-		out[key] = vals
+		out[strings.ToLower(key)] = nil
+	}
+	for k, vals := range h {
+		name := strings.ToLower(strings.TrimSpace(k))
+		out[name] = append(out[name], vals...)
+	}
+	for name, vals := range out {
+		sort.Strings(vals)
+		out[name] = vals
 	}
 	return out
+}
+
+// sameInterfaceValue compares two interface values by identity of the boxed
+// value. This distinguishes closures created from the same function literal
+// (reflect.Value.Pointer would report only the code pointer).
+func sameInterfaceValue(a, b interface{}) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return false
+	}
+	return interfaceData(a) == interfaceData(b)
+}
+
+func interfaceData(v interface{}) unsafe.Pointer {
+	return (*struct {
+		typ  unsafe.Pointer
+		data unsafe.Pointer
+	})(unsafe.Pointer(&v)).data
+}
+
+// identityRequestState returns the token, identity snapshot, and bound HTTP
+// client under one lock acquisition so a single request cannot mix credentials
+// from different identity generations. Lock order is tokenMu -> identityMu ->
+// transportMu, matching refreshIdentity/identify.
+func (s *Session) identityRequestState() (string, IdentitySnapshot, *http.Client) {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	s.identityMu.RLock()
+	defer s.identityMu.RUnlock()
+	s.transportMu.RLock()
+	defer s.transportMu.RUnlock()
+	return s.Token, s.identity.clone(), s.Client
+}
+
+// redactGatewayPayload returns a log-safe rendering of a gateway payload. User
+// READY payloads carry auth_token, a live session credential, which must never
+// be written to logs.
+func (s *Session) redactGatewayPayload(raw []byte) string {
+	sraw := string(raw)
+	if s.Account != AccountUser {
+		return sraw
+	}
+	dec := json.NewDecoder(strings.NewReader(sraw))
+	dec.UseNumber()
+	var v interface{}
+	if err := dec.Decode(&v); err != nil {
+		return "[redacted]"
+	}
+	redacted, changed := redactJSONValue(v)
+	if !changed {
+		return sraw
+	}
+	out, err := json.Marshal(redacted)
+	if err != nil {
+		return "[redacted]"
+	}
+	return string(out)
+}
+
+func isSensitiveKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if strings.Contains(lk, "token") || strings.Contains(lk, "password") || strings.Contains(lk, "secret") {
+		return true
+	}
+	switch lk {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie":
+		return true
+	}
+	return false
+}
+
+func redactJSONValue(v interface{}) (interface{}, bool) {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		changed := false
+		for k, child := range val {
+			if isSensitiveKey(k) {
+				val[k] = "[redacted]"
+				changed = true
+				continue
+			}
+			nv, c := redactJSONValue(child)
+			if c {
+				val[k] = nv
+				changed = true
+			}
+		}
+		return val, changed
+	case []interface{}:
+		changed := false
+		for i, child := range val {
+			nv, c := redactJSONValue(child)
+			if c {
+				val[i] = nv
+				changed = true
+			}
+		}
+		return val, changed
+	default:
+		return v, false
+	}
+}
+
+// redactRequestURL hides sensitive user-session URL segments/query values from
+// debug logs (for example webhook tokens).
+func (s *Session) redactRequestURL(raw string) string {
+	if s.Account != AccountUser {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[redacted]"
+	}
+	prefix := ""
+	trimmed := u.Path
+	if strings.HasPrefix(trimmed, "/") {
+		prefix = "/"
+		trimmed = trimmed[1:]
+	}
+	parts := strings.Split(trimmed, "/")
+	pathChanged := false
+	for i, seg := range parts {
+		// Webhook and interaction tokens occupy the path segment two positions
+		// after "webhooks"/"interactions", e.g.
+		// /webhooks/{id}/{token}/messages/{id} or /interactions/{id}/{token}/callback.
+		if strings.EqualFold(seg, "webhooks") || strings.EqualFold(seg, "interactions") {
+			if i+2 < len(parts) && parts[i+2] != "" {
+				parts[i+2] = "[redacted]"
+				pathChanged = true
+			}
+		}
+	}
+	if pathChanged {
+		u.Path = prefix + strings.Join(parts, "/")
+		u.RawPath = ""
+	}
+	if u.User != nil {
+		u.User = url.User("[redacted]")
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if isSensitiveKey(k) {
+			q.Set(k, "[redacted]")
+			changed = true
+		}
+	}
+	if changed {
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+// redactRequestHeader hides user-session credential headers from debug logs.
+func (s *Session) redactRequestHeader(key string, values []string) []string {
+	if s.Account != AccountUser {
+		return values
+	}
+	trimmed := strings.TrimSpace(key)
+	if isSensitiveKey(trimmed) {
+		return []string{"[redacted]"}
+	}
+	return values
+}
+
+func redactHeadersCopy(h http.Header) http.Header {
+	if h == nil {
+		return nil
+	}
+	out := h.Clone()
+	for k := range out {
+		trimmed := strings.TrimSpace(k)
+		if isSensitiveKey(trimmed) {
+			delete(out, k)
+			continue
+		}
+		for _, protected := range userProtectedHeaders {
+			if strings.EqualFold(trimmed, protected) {
+				delete(out, k)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (s *Session) redactedRequestCopy(req *http.Request) *http.Request {
+	cp := new(http.Request)
+	*cp = *req
+	cp.Header = redactHeadersCopy(req.Header)
+	if req.URL != nil {
+		if parsed, err := url.Parse(s.redactRequestURL(req.URL.String())); err == nil {
+			cp.URL = parsed
+			if req.RequestURI != "" {
+				cp.RequestURI = parsed.RequestURI()
+			}
+		}
+	}
+	return cp
+}
+
+// sanitizeRESTError strips live user credentials and token-bearing URLs from
+// the request/response copies retained on REST errors. Bot errors are unchanged.
+func (s *Session) sanitizeRESTError(e *RESTError) *RESTError {
+	if e == nil || s.Account != AccountUser {
+		return e
+	}
+	if e.Request != nil {
+		e.Request = s.redactedRequestCopy(e.Request)
+	}
+	if e.Response != nil {
+		respCopy := *e.Response
+		respCopy.Header = redactHeadersCopy(e.Response.Header)
+		if e.Request != nil {
+			respCopy.Request = e.Request
+		} else if e.Response.Request != nil {
+			respCopy.Request = s.redactedRequestCopy(e.Response.Request)
+		}
+		e.Response = &respCopy
+	}
+	return e
+}
+
+// redactTransportError hides token-bearing URLs from transport error strings
+// returned to user-session callers. Bot errors are unchanged.
+func (s *Session) redactTransportError(err error, req *http.Request) error {
+	if err == nil || s.Account != AccountUser {
+		return err
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		cp := *uerr
+		cp.URL = s.redactRequestURL(uerr.URL)
+		return &cp
+	}
+	msg := err.Error()
+	if req != nil && req.URL != nil {
+		raw := req.URL.String()
+		redacted := s.redactRequestURL(raw)
+		if raw != redacted {
+			msg = strings.ReplaceAll(msg, raw, redacted)
+		}
+	}
+	if msg != err.Error() {
+		return errors.New(msg)
+	}
+	return err
+}
+
+func isNilIdentity(id IdentityProvider) bool {
+	if id == nil {
+		return true
+	}
+	v := reflect.ValueOf(id)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
+		return v.IsNil()
+	}
+	return false
 }
 
 func stringSlicesEqual(a, b []string) bool {
@@ -62,6 +331,7 @@ func stringSlicesEqual(a, b []string) bool {
 
 var (
 	ErrIdentityRequired        = errors.New("discordgo: user session requires a client identity provider")
+	ErrUserTokenRequired       = errors.New("discordgo: NewUser requires a non-empty user token")
 	ErrUserTokenPrefixed       = errors.New("discordgo: NewUser expects a raw user token without Bot/Bearer prefix")
 	ErrUserEndpointUnsupported = errors.New("discordgo: endpoint is not available to user accounts")
 	ErrUserUnauthorized        = errors.New("discordgo: user token was unauthorized or revoked")
@@ -82,7 +352,9 @@ func (e *userUnauthorizedError) Is(target error) bool { return target == ErrUser
 
 // IdentitySnapshot is one immutable, coherent client identity. All REST
 // headers, gateway upgrade headers, Identify properties, cookies and capability
-// values in a snapshot must describe the same client.
+// values in a snapshot must describe the same client. Providers must treat the
+// snapshot (including nested SuperProperties values) as read-only after
+// returning it; cloning is shallow for nested map/slice values.
 type IdentitySnapshot struct {
 	UserAgent       string
 	SuperProperties map[string]interface{}
@@ -152,6 +424,10 @@ func (s IdentitySnapshot) RESTHeaderMap() http.Header {
 	h.Set("User-Agent", s.UserAgent)
 	if sp := s.SuperPropertiesHeader(); sp != "" {
 		h.Set("X-Super-Properties", sp)
+	} else {
+		// Do not let a stale header-supplied value survive when the snapshot has
+		// no super properties.
+		h.Del("X-Super-Properties")
 	}
 	return h
 }
@@ -228,36 +504,94 @@ func (s *Session) setIdentitySnapshot(snapshot IdentitySnapshot) {
 
 // sanitizeIdentitySnapshot strips identity headers that must be derived from
 // the session Token and Cookies so the snapshot cannot pin a stale credential.
+// Matching is case-insensitive across all map keys, and remaining keys are
+// canonicalized so case-variant duplicates cannot survive.
 func sanitizeIdentitySnapshot(snapshot IdentitySnapshot) IdentitySnapshot {
 	if snapshot.RESTHeaders != nil {
-		h := snapshot.RESTHeaders.Clone()
-		h.Del("Authorization")
-		h.Del("Cookie")
-		snapshot.RESTHeaders = h
+		snapshot.RESTHeaders = sanitizeIdentityHeaders(snapshot.RESTHeaders)
 	}
 	if snapshot.GatewayHeaders != nil {
-		h := snapshot.GatewayHeaders.Clone()
-		h.Del("Authorization")
-		h.Del("Cookie")
-		snapshot.GatewayHeaders = h
+		snapshot.GatewayHeaders = sanitizeIdentityHeaders(snapshot.GatewayHeaders)
 	}
 	return snapshot
+}
+
+func sanitizeIdentityHeaders(h http.Header) http.Header {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make(http.Header, len(h))
+	for _, k := range keys {
+		trimmed := strings.TrimSpace(k)
+		if strings.EqualFold(trimmed, "Authorization") || strings.EqualFold(trimmed, "Cookie") {
+			continue
+		}
+		ck := http.CanonicalHeaderKey(trimmed)
+		for _, v := range h[k] {
+			if !sliceContains(out[ck], v) {
+				out[ck] = append(out[ck], v)
+			}
+		}
+	}
+	return out
+}
+
+func sliceContains(values []string, target string) bool {
+	for _, v := range values {
+		if v == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Session) refreshIdentity() error {
 	if s.Account != AccountUser || s.Identity == nil {
 		return nil
 	}
+	// Serialize refreshes so two concurrent reconnects cannot interleave the
+	// provider refresh, transport rebind, and snapshot publication.
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
 	if err := s.Identity.Refresh(); err != nil {
 		return err
 	}
 	snapshot := sanitizeIdentitySnapshot(s.Identity.Snapshot())
-	// Refresh must rebind transport and seeded cookies as well as headers.
-	if err := applyIdentityTransport(s, snapshot); err != nil {
+	// Publish the transport binding and snapshot together. Lock order is
+	// wsMutex -> identityMu -> transportMu, matching heartbeat readers that
+	// hold wsMutex while reading the snapshot for Op 41.
+	s.wsMutex.Lock()
+	defer s.wsMutex.Unlock()
+	s.identityMu.Lock()
+	defer s.identityMu.Unlock()
+	if err := applyIdentityTransportLocked(s, snapshot); err != nil {
 		return err
 	}
-	s.setIdentitySnapshot(snapshot)
+	if s.identity.Properties.ClientHeartbeatSessionID != snapshot.Properties.ClientHeartbeatSessionID ||
+		s.identity.Properties.ClientLaunchID != snapshot.Properties.ClientLaunchID {
+		nowMS := time.Now().UnixNano() / int64(time.Millisecond)
+		s.qosInitializedAt = nowMS
+		s.lastTimeSpentSent = nowMS
+	}
+	s.identity = snapshot.clone()
+	// Session.UserAgent is intentionally not rewritten here: it is an exported,
+	// unsynchronized field. User-session REST/gateway requests use the live
+	// snapshot's UserAgent instead.
 	return nil
+}
+
+// identityAndDialer returns a coherent identity snapshot and bound gateway
+// dialer.
+func (s *Session) identityAndDialer() (IdentitySnapshot, *websocket.Dialer) {
+	s.identityMu.RLock()
+	defer s.identityMu.RUnlock()
+	s.transportMu.RLock()
+	defer s.transportMu.RUnlock()
+	return s.identity.clone(), s.Dialer
 }
 
 // getToken and setToken guard Session.Token/Identify.Token because READY can
@@ -312,89 +646,89 @@ func cloneIdentifyClientState(cs *IdentifyClientState) *IdentifyClientState {
 	return &out
 }
 
-// mergeIdentifyClientState combines the snapshot's client state with values
-// cached from READY, which carry the freshest versions and API code version.
+// mergeIdentifyClientState combines the snapshot's client state with the only
+// value cached from READY (the API code version). Stale snapshot values are not
+// replayed from cache; the snapshot always supplies the rest.
 func mergeIdentifyClientState(snapshot, cached *IdentifyClientState) *IdentifyClientState {
-	if snapshot == nil && cached == nil {
-		return nil
-	}
-	out := &IdentifyClientState{}
+	var out *IdentifyClientState
 	if snapshot != nil {
-		*out = *snapshot
+		cs := *snapshot
 		if snapshot.GuildVersions != nil {
-			out.GuildVersions = make(map[string]int, len(snapshot.GuildVersions))
+			cs.GuildVersions = make(map[string]int, len(snapshot.GuildVersions))
 			for k, v := range snapshot.GuildVersions {
-				out.GuildVersions[k] = v
+				cs.GuildVersions[k] = v
 			}
 		}
+		out = &cs
 	}
-	if cached != nil {
-		if cached.HighestLastMessageID != "" {
-			out.HighestLastMessageID = cached.HighestLastMessageID
+	if cached != nil && cached.APICodeVersion != 0 {
+		if out == nil {
+			out = &IdentifyClientState{}
 		}
-		if cached.ReadStateVersion != 0 {
-			out.ReadStateVersion = cached.ReadStateVersion
-		}
-		if cached.UserGuildSettingsVersion != 0 {
-			out.UserGuildSettingsVersion = cached.UserGuildSettingsVersion
-		}
-		if cached.UserSettingsVersion != 0 {
-			out.UserSettingsVersion = cached.UserSettingsVersion
-		}
-		if cached.PrivateChannelsVersion != "" {
-			out.PrivateChannelsVersion = cached.PrivateChannelsVersion
-		}
-		if cached.APICodeVersion != 0 {
-			out.APICodeVersion = cached.APICodeVersion
-		}
-		if cached.InitialGuildID != "" {
-			out.InitialGuildID = cached.InitialGuildID
-		}
-		if len(cached.GuildVersions) > 0 {
-			if out.GuildVersions == nil {
-				out.GuildVersions = make(map[string]int, len(cached.GuildVersions))
-			}
-			for k, v := range cached.GuildVersions {
-				out.GuildVersions[k] = v
-			}
-		}
+		out.APICodeVersion = cached.APICodeVersion
 	}
 	return out
 }
 
 func (s *Session) applyAuthorizationAndIdentity(req *http.Request) {
 	token := s.getToken()
-	if s.Account == AccountUser {
-		snapshot := s.currentIdentitySnapshot()
-		for key, values := range snapshot.RESTHeaderMap() {
-			req.Header[key] = values
-		}
-		// When a cookie jar is attached it sends the seeded snapshot cookies
-		// automatically; adding them here too would duplicate Cookie values.
-		client := s.httpClient()
-		if client == nil || client.Jar == nil {
-			for _, cookie := range snapshot.Cookies {
-				if cookie != nil {
-					req.AddCookie(cookie)
-				}
-			}
-		}
-		// Token is applied last so it always wins over snapshot headers.
-		if token != "" {
-			req.Header.Set("Authorization", token)
-		}
-		return
-	}
 	if token != "" {
 		req.Header.Set("Authorization", token)
 	}
 	req.Header.Set("User-Agent", s.UserAgent)
 }
 
+// isUserIdentityHost reports whether host is a Discord API host that may
+// receive user-account credentials. CDN and other hosts must not.
+func isUserIdentityHost(host string) bool {
+	for _, endpoint := range []string{EndpointDiscord, EndpointAPI} {
+		if u, err := url.Parse(endpoint); err == nil && u.Host != "" && strings.EqualFold(u.Host, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyUserIdentity writes identity headers, cookies, and token from a single
+// coherent request state captured by identityRequestState.
+func applyUserIdentity(req *http.Request, token string, snapshot IdentitySnapshot, client *http.Client) {
+	if req.URL == nil || !isUserIdentityHost(req.URL.Host) {
+		return
+	}
+	for key, values := range snapshot.RESTHeaderMap() {
+		req.Header[key] = values
+	}
+	// When a cookie jar is attached it sends the seeded snapshot cookies
+	// automatically; adding them here too would duplicate Cookie values.
+	if client == nil || client.Jar == nil {
+		for _, cookie := range snapshot.Cookies {
+			if cookie != nil {
+				req.AddCookie(cookie)
+			}
+		}
+	}
+	// Token is applied last so it always wins over snapshot headers.
+	if token != "" {
+		req.Header.Set("Authorization", token)
+	}
+}
+
 func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) error {
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
+	return applyIdentityTransportBody(s, snapshot)
+}
 
+// applyIdentityTransportLocked additionally allows refreshIdentity to hold
+// identityMu while publishing the transport binding and snapshot together.
+// Lock order is identityMu (if held) then transportMu.
+func applyIdentityTransportLocked(s *Session, snapshot IdentitySnapshot) error {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	return applyIdentityTransportBody(s, snapshot)
+}
+
+func applyIdentityTransportBody(s *Session, snapshot IdentitySnapshot) error {
 	wasBound := s.identityTransportBound
 
 	if s.Client != nil {
@@ -402,20 +736,24 @@ func applyIdentityTransport(s *Session, snapshot IdentitySnapshot) error {
 		changed := false
 
 		if snapshot.ProxyURL != nil {
+			base := s.identityBaseTransport
 			if !wasBound {
-				s.identityBaseTransport = client.Transport
+				base = client.Transport
 			}
 			var transport *http.Transport
-			if s.identityBaseTransport == nil {
+			if base == nil {
 				if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
 					transport = defaultTransport.Clone()
 				} else {
 					transport = &http.Transport{}
 				}
-			} else if base, ok := s.identityBaseTransport.(*http.Transport); ok {
-				transport = base.Clone()
+			} else if t, ok := base.(*http.Transport); ok {
+				transport = t.Clone()
 			} else {
 				return ErrIdentityProxyTransport
+			}
+			if !wasBound {
+				s.identityBaseTransport = base
 			}
 			transport.Proxy = http.ProxyURL(snapshot.ProxyURL)
 			next := *client

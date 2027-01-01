@@ -41,6 +41,7 @@ type Session struct {
 	identityMu sync.RWMutex
 	identity   IdentitySnapshot
 	tokenMu    sync.RWMutex
+	refreshMu  sync.Mutex
 
 	// identityTransportBound records whether the session applied an
 	// identity-bound proxy transport, so a refresh can clear it.
@@ -77,6 +78,8 @@ type Session struct {
 
 	// qosInitializedAt is the Unix millisecond time used by Opcode 41.
 	qosInitializedAt int64
+	// lastTimeSpentSent is the Unix millisecond time Opcode 41 was last sent.
+	lastTimeSpentSent int64
 
 	// TODO: Remove Below, Deprecated, Use Identify struct
 	// Should the session request compressed websocket data.
@@ -1531,10 +1534,21 @@ type VoiceState struct {
 // A Presence stores the online, offline, or idle and game status of Guild members.
 type Presence struct {
 	User         *User        `json:"user"`
+	UserID       string       `json:"user_id,omitempty"`
 	Status       Status       `json:"status"`
 	Activities   []*Activity  `json:"activities"`
 	Since        *int         `json:"since"`
 	ClientStatus ClientStatus `json:"client_status"`
+}
+
+func (p *Presence) userID() string {
+	if p == nil {
+		return ""
+	}
+	if p.User != nil && p.User.ID != "" {
+		return p.User.ID
+	}
+	return p.UserID
 }
 
 // A TimeStamps struct contains start and end times used in the rich presence "playing .." Game
@@ -1636,7 +1650,10 @@ type Member struct {
 
 // userID returns the member's user ID whether it was embedded or deduped.
 func (m *Member) userID() string {
-	if m.User != nil {
+	if m == nil {
+		return ""
+	}
+	if m.User != nil && m.User.ID != "" {
 		return m.User.ID
 	}
 	return m.UserID

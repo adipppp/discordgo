@@ -29,6 +29,28 @@ import (
 // Code related to both VoiceConnection Websocket and UDP connections.
 // ------------------------------------------------------------------------------------------------
 
+// debugStruct returns a log-safe view of the voice connection for user
+// sessions, avoiding embedded session credentials and the voice token. Callers
+// must hold v's lock (read or write) when invoking it.
+func (v *VoiceConnection) debugStruct() interface{} {
+	if v.session != nil && v.session.Account == AccountUser {
+		return struct {
+			Endpoint  string
+			GuildID   string
+			ChannelID string
+			UserID    string
+			Ready     bool
+		}{
+			Endpoint:  v.endpoint,
+			GuildID:   v.GuildID,
+			ChannelID: v.ChannelID,
+			UserID:    v.UserID,
+			Ready:     v.Ready,
+		}
+	}
+	return v
+}
+
 // A VoiceConnection struct holds all the data and functions related to a Discord Voice Connection.
 type VoiceConnection struct {
 	sync.RWMutex
@@ -314,15 +336,20 @@ func (v *VoiceConnection) open() (err error) {
 	vg := "wss://" + strings.TrimSuffix(v.endpoint, ":80")
 	v.log(LogInformational, "connecting to voice endpoint %s", vg)
 	header := http.Header{}
+	var dialer *websocket.Dialer
 	if v.session.Account == AccountUser {
-		for key, values := range v.session.currentIdentitySnapshot().GatewayHeaderMap() {
+		snapshot, d := v.session.identityAndDialer()
+		dialer = d
+		for key, values := range snapshot.GatewayHeaderMap() {
 			header[key] = values
 		}
+	} else {
+		dialer = v.session.wsDialer()
 	}
-	v.wsConn, _, err = v.session.wsDialer().Dial(vg, header)
+	v.wsConn, _, err = dialer.Dial(vg, header)
 	if err != nil {
 		v.log(LogWarning, "error connecting to voice endpoint %s, %s", vg, err)
-		v.log(LogDebug, "voice struct: %#v\n", v)
+		v.log(LogDebug, "voice struct: %#v\n", v.debugStruct())
 		return
 	}
 
@@ -800,7 +827,9 @@ func (v *VoiceConnection) opusSender(udpConn *net.UDPConn, close <-chan struct{}
 
 		if err != nil {
 			v.log(LogError, "udp write error, %s", err)
-			v.log(LogDebug, "voice struct: %#v\n", v)
+			v.RLock()
+			v.log(LogDebug, "voice struct: %#v\n", v.debugStruct())
+			v.RUnlock()
 			return
 		}
 
@@ -852,7 +881,9 @@ func (v *VoiceConnection) opusReceiver(udpConn *net.UDPConn, close <-chan struct
 			if sameConnection {
 
 				v.log(LogError, "udp read error, %s, %s", v.endpoint, err)
-				v.log(LogDebug, "voice struct: %#v\n", v)
+				v.RLock()
+				v.log(LogDebug, "voice struct: %#v\n", v.debugStruct())
+				v.RUnlock()
 
 				go v.reconnect()
 			}
