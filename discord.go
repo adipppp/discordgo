@@ -23,7 +23,7 @@ import (
 )
 
 // VERSION of DiscordGo, follows Semantic Versioning. (http://semver.org/)
-const VERSION = "0.29.0"
+const VERSION = "0.30.0"
 
 // New creates a bot Discord session with the provided token.
 // The token must be prefixed with "Bot " or "Bearer ", as before.
