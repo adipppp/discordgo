@@ -962,6 +962,28 @@ type Guild struct {
 	StageInstances []*StageInstance `json:"stage_instances"`
 }
 
+// UnmarshalJSON decodes a Guild and falls back to properties.name when the
+// top-level name is empty, matching user-gateway payloads sent with desktop
+// capabilities.
+func (g *Guild) UnmarshalJSON(data []byte) error {
+	type alias Guild
+	raw := struct {
+		*alias
+		Properties struct {
+			Name string `json:"name"`
+		} `json:"properties"`
+	}{
+		alias: (*alias)(g),
+	}
+	if err := Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if g.Name == "" && raw.Properties.Name != "" {
+		g.Name = raw.Properties.Name
+	}
+	return nil
+}
+
 // A GuildPreview holds data related to a specific public Discord Guild, even if the user is not in the guild.
 type GuildPreview struct {
 	// The ID of the guild.

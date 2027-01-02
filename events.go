@@ -326,15 +326,30 @@ type GuildCreate struct {
 	*Guild
 }
 
+// UnmarshalJSON is a helper function to unmarshal GuildCreate object.
+func (g *GuildCreate) UnmarshalJSON(b []byte) error {
+	return json.Unmarshal(b, &g.Guild)
+}
+
 // GuildUpdate is the data for a GuildUpdate event.
 type GuildUpdate struct {
 	*Guild
+}
+
+// UnmarshalJSON is a helper function to unmarshal GuildUpdate object.
+func (g *GuildUpdate) UnmarshalJSON(b []byte) error {
+	return json.Unmarshal(b, &g.Guild)
 }
 
 // GuildDelete is the data for a GuildDelete event.
 type GuildDelete struct {
 	*Guild
 	BeforeDelete *Guild `json:"-"`
+}
+
+// UnmarshalJSON is a helper function to unmarshal GuildDelete object.
+func (g *GuildDelete) UnmarshalJSON(b []byte) error {
+	return json.Unmarshal(b, &g.Guild)
 }
 
 // GuildBanAdd is the data for a GuildBanAdd event.
