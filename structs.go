@@ -67,6 +67,12 @@ type Session struct {
 	// Should the session retry requests when rate limited.
 	ShouldRetryOnRateLimit bool
 
+	// Should user sessions send experimental Opcode 40 QoS heartbeats (and
+	// periodic Opcode 41 telemetry) alongside standard Opcode 1 heartbeats.
+	// Disabled by default because Discord may close connections with 4002 on
+	// unexpected QoS payloads.
+	ShouldSendQoSHeartbeat bool
+
 	// Identify is sent during initial handshake with the discord gateway.
 	// https://discord.com/developers/docs/topics/gateway#identify
 	Identify Identify

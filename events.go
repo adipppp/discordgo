@@ -1,6 +1,7 @@
 package discordgo
 
 import (
+	"bytes"
 	"encoding/json"
 )
 
@@ -179,6 +180,23 @@ type AuthSessionChange struct {
 // SessionsReplace is the data for a SESSIONS_REPLACE event.
 type SessionsReplace struct {
 	Sessions json.RawMessage `json:"sessions,omitempty"`
+}
+
+// UnmarshalJSON accepts both Discord's raw JSON array payload and the wrapped
+// object shape {"sessions": [...]}.
+func (sr *SessionsReplace) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		sr.Sessions = append(json.RawMessage(nil), trimmed...)
+		return nil
+	}
+	type alias SessionsReplace
+	var wrapped alias
+	if err := json.Unmarshal(data, &wrapped); err != nil {
+		return err
+	}
+	*sr = SessionsReplace(wrapped)
+	return nil
 }
 
 // ChannelRecipientAdd is the data for a CHANNEL_RECIPIENT_ADD event.

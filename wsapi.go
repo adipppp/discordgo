@@ -135,12 +135,12 @@ func (s *Session) open(refresh bool) error {
 	}()
 
 	// The first response from Discord should be an Op 10 (Hello) Packet.
-	// When processed by onEvent the heartbeat goroutine will be started.
+	// Handle handshake ops directly so open() never re-locks or calls reconnect().
 	mt, m, err := s.wsConn.ReadMessage()
 	if err != nil {
 		return s.wrapGatewayReadError(err)
 	}
-	e, err := s.onEvent(mt, m)
+	e, err := s.handleGatewayMessage(mt, m, true)
 	if err != nil {
 		return err
 	}
@@ -202,13 +202,19 @@ func (s *Session) open(refresh bool) error {
 	}
 
 	// Now Discord should send us a READY or RESUMED packet.
-	mt, m, err = s.wsConn.ReadMessage()
-	if err != nil {
-		return s.wrapGatewayReadError(err)
-	}
-	e, err = s.onEvent(mt, m)
-	if err != nil {
-		return err
+	for {
+		mt, m, err = s.wsConn.ReadMessage()
+		if err != nil {
+			return s.wrapGatewayReadError(err)
+		}
+		e, err = s.handleGatewayMessage(mt, m, true)
+		if err != nil {
+			return err
+		}
+		if e.Operation == 11 {
+			continue
+		}
+		break
 	}
 	if e.Type != `READY` && e.Type != `RESUMED` {
 		// This is not fatal, but it does not follow their API documentation.
@@ -338,6 +344,7 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 	for {
 		s.RLock()
 		last := s.LastHeartbeatAck
+		sendQoS := s.ShouldSendQoSHeartbeat
 		s.RUnlock()
 		sequence := atomic.LoadInt64(s.sequence)
 		s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
@@ -346,7 +353,7 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 		// Op 1 is the protocol heartbeat whose Op 11 ack drives the liveness
 		// check below; it must be sent for all accounts.
 		err = wsConn.WriteJSON(heartbeatOp{1, sequence})
-		if err == nil && s.Account == AccountUser {
+		if err == nil && s.Account == AccountUser && sendQoS {
 			snapshot := s.currentIdentitySnapshot()
 			reasons := snapshot.QoSReasons
 			if len(reasons) == 0 {
@@ -648,6 +655,12 @@ func (s *Session) requestGuildMembers(data requestGuildMembersData) (err error) 
 	return
 }
 
+func (s *Session) clearResumeStateLocked() {
+	s.resumeGatewayURL = ""
+	s.sessionID = ""
+	atomic.StoreInt64(s.sequence, 0)
+}
+
 // onEvent is the "event handler" for all messages received on the
 // Discord Gateway API websocket connection.
 //
@@ -657,6 +670,10 @@ func (s *Session) requestGuildMembers(data requestGuildMembersData) (err error) 
 // If you use the AddHandler() function to register a handler for the
 // "OnEvent" event then all events will be passed to that handler.
 func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
+	return s.handleGatewayMessage(messageType, message, false)
+}
+
+func (s *Session) handleGatewayMessage(messageType int, message []byte, inOpen bool) (*Event, error) {
 
 	var err error
 	var reader io.Reader
@@ -709,6 +726,10 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Reconnect
 	// Must immediately disconnect from gateway and reconnect to new gateway.
 	if e.Operation == 7 {
+		if inOpen {
+			s.log(LogInformational, "gateway requested reconnect during open")
+			return e, errors.New("gateway requested reconnect during open")
+		}
 		s.log(LogInformational, "Closing and reconnecting in response to Op7")
 		s.closeForReconnect()
 		s.reconnect()
@@ -718,6 +739,19 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Invalid Session
 	// Must respond with a Identify packet.
 	if e.Operation == 9 {
+		if inOpen {
+			var resumable bool
+			if err := json.Unmarshal(e.RawData, &resumable); err != nil {
+				s.log(LogError, "error unmarshalling invalid session event, %s", err)
+				return e, fmt.Errorf("error unmarshalling invalid session event, %s", err)
+			}
+			if !resumable {
+				s.log(LogInformational, "Gateway session is not resumable, discarding its information")
+				s.clearResumeStateLocked()
+			}
+			return e, fmt.Errorf("gateway invalid session during open (resumable=%t)", resumable)
+		}
+
 		s.log(LogInformational, "Closing and reconnecting in response to Op9")
 		s.closeForReconnect()
 
@@ -729,9 +763,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 
 		if !resumable {
 			s.log(LogInformational, "Gateway session is not resumable, discarding its information")
-			s.resumeGatewayURL = ""
-			s.sessionID = ""
-			atomic.StoreInt64(s.sequence, 0)
+			s.Lock()
+			s.clearResumeStateLocked()
+			s.Unlock()
 		}
 
 		s.reconnect()
@@ -744,9 +778,15 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	}
 
 	if e.Operation == 11 {
-		s.Lock()
-		s.LastHeartbeatAck = time.Now().UTC()
-		s.Unlock()
+		now := time.Now().UTC()
+		if inOpen {
+			// open() already holds s.Lock().
+			s.LastHeartbeatAck = now
+		} else {
+			s.Lock()
+			s.LastHeartbeatAck = now
+			s.Unlock()
+		}
 		s.log(LogDebug, "got heartbeat ACK")
 		return e, nil
 	}
