@@ -1,6 +1,6 @@
 ## DiscordGo
 <hr>
-<img align="right" src="https://github.com/bwmarrin/discordgo/blob/master/docs/img/discordgo.png">
+<img align="right" src="https://github.com/adipppp/discordgo/blob/master/docs/img/discordgo.svg">
 
 [Go](https://golang.org/) (Golang) interface for the [Discord](https://discord.com/) 
 chat service.  Provides both low-level direct bindings to the 
@@ -20,8 +20,8 @@ gamers that's free, secure, and works on both your desktop and phone.
 
 ### Learn More
 * Check out the [Getting Started](GettingStarted.md) section
-* Read the reference docs on [Godoc](https://godoc.org/github.com/bwmarrin/discordgo) or [GoWalker](https://gowalker.org/github.com/bwmarrin/discordgo)
-* Try the [examples](https://github.com/bwmarrin/discordgo/tree/master/examples)
+* Read the reference docs on [Godoc](https://godoc.org/github.com/adipppp/discordgo) or [GoWalker](https://gowalker.org/github.com/adipppp/discordgo)
+* Try the [examples](https://github.com/adipppp/discordgo/tree/master/examples)
 * Explore [Awesome DiscordGo](https://github.com/bwmarrin/discordgo/wiki/Awesome-DiscordGo)
 
 ### Join Us!

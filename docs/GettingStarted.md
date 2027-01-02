@@ -61,7 +61,7 @@ always pull the latest tagged release from the master branch. Then run
 Run go get to download the package to your GOPATH/src folder.
 
 ```sh
-go get github.com/bwmarrin/discordgo
+go get github.com/adipppp/discordgo
 ```
 
 Finally, compile and install the package into the GOPATH/pkg folder. This isn't
@@ -69,7 +69,7 @@ absolutely required but doing this will allow the Go plugin for your editor to
 provide autocomplete for all DiscordGo functions.
 
 ```sh
-cd $GOPATH/src/github.com/bwmarrin/discordgo
+cd $GOPATH/src/github.com/adipppp/discordgo
 go install
 ```
 

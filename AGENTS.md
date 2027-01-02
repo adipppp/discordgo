@@ -51,7 +51,7 @@ Lifecycle: DEFINE (`spec-driven-development`) → PLAN (`planning-and-task-break
 
 - Follow [`CONTRIBUTING.md`](CONTRIBUTING.md) for REST method naming, parameter structs, event naming, and named returns.
 - Preserve Go 1.13 compatibility in the root module (see `go.mod` and `.github/workflows/ci.yml`).
-- Keep upstream `bwmarrin/discordgo` references unchanged unless explicitly tasked with updating them.
+- Keep historical upstream links (PR comments, wiki pages, copyright headers, and related `bwmarrin/*` repos) pointing to `bwmarrin`.
 
 ## Verification
 
