@@ -703,6 +703,64 @@ func TestRefreshIdentityRebindsTransportAndCookies(t *testing.T) {
 	}
 }
 
+func TestUserHeartbeatDefaultSendsProtocolOnly(t *testing.T) {
+	received := make(chan []byte, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Upgrade(w, r, nil, 1024, 1024)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			received <- msg
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dialing test gateway: %v", err)
+	}
+	s, err := NewUser("raw-token", StaticIdentity{Identity: testIdentity()})
+	if err != nil {
+		t.Fatalf("NewUser returned error: %v", err)
+	}
+	listening := make(chan interface{})
+	go s.heartbeat(conn, listening, 1000)
+
+	ops := map[int]bool{}
+	deadline := time.After(200 * time.Millisecond)
+collect:
+	for {
+		select {
+		case msg := <-received:
+			var payload struct {
+				Op int `json:"op"`
+			}
+			if err := json.Unmarshal(msg, &payload); err != nil {
+				t.Fatalf("decoding heartbeat: %v", err)
+			}
+			ops[payload.Op] = true
+		case <-deadline:
+			break collect
+		}
+	}
+	close(listening)
+	_ = conn.Close()
+
+	if !ops[1] {
+		t.Error("expected protocol heartbeat Op 1 by default")
+	}
+	if ops[40] {
+		t.Errorf("did not expect QoS heartbeat Op 40 by default, got ops %v", ops)
+	}
+}
+
 func TestUserHeartbeatSendsProtocolAndQoS(t *testing.T) {
 	received := make(chan []byte, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -730,6 +788,7 @@ func TestUserHeartbeatSendsProtocolAndQoS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewUser returned error: %v", err)
 	}
+	s.ShouldSendQoSHeartbeat = true
 	listening := make(chan interface{})
 	go s.heartbeat(conn, listening, 1000)
 

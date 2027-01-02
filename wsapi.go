@@ -344,6 +344,7 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 	for {
 		s.RLock()
 		last := s.LastHeartbeatAck
+		sendQoS := s.ShouldSendQoSHeartbeat
 		s.RUnlock()
 		sequence := atomic.LoadInt64(s.sequence)
 		s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
@@ -352,7 +353,7 @@ func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}
 		// Op 1 is the protocol heartbeat whose Op 11 ack drives the liveness
 		// check below; it must be sent for all accounts.
 		err = wsConn.WriteJSON(heartbeatOp{1, sequence})
-		if err == nil && s.Account == AccountUser {
+		if err == nil && s.Account == AccountUser && sendQoS {
 			snapshot := s.currentIdentitySnapshot()
 			reasons := snapshot.QoSReasons
 			if len(reasons) == 0 {
